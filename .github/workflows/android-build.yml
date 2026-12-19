@@ -11,6 +11,14 @@ on:
         description: "Branch of the private source repository to build"
         required: false
         default: "ci/final-workflow"
+      arch:
+        description: "Target architecture (arm64 = real device, x86_64 = cloud phone)"
+        required: false
+        type: choice
+        default: "arm64"
+        options:
+          - arm64
+          - x86_64
 
 permissions:
   contents: read
@@ -20,7 +28,7 @@ concurrency:
 
 jobs:
   build:
-    name: Unity 2023.1.13f1 Android x86_64 APK
+    name: Unity 2023.1.13f1 Android ${{ inputs.arch }} APK
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
@@ -195,10 +203,10 @@ jobs:
         path: Library
         # Key tracks actual import inputs, not every commit SHA. Workflow-only or
         # documentation-only commits therefore reuse the exact same Library cache.
-        key: Library-sword-2023.1.13f1-android-x86_64-v2-${{ steps.library-fingerprint.outputs.hash }}
+        key: Library-sword-2023.1.13f1-android-${{ inputs.arch }}-v2-${{ steps.library-fingerprint.outputs.hash }}
         restore-keys: |
-          Library-sword-2023.1.13f1-android-x86_64-v2-
-          Library-sword-2023.1.13f1-android-x86_64-v1-
+          Library-sword-2023.1.13f1-android-${{ inputs.arch }}-v2-
+          Library-sword-2023.1.13f1-android-${{ inputs.arch }}-v1-
           Library-sword-2023.1.13f1-android-arm64-v1-
 
     - name: Restore Unity Editor with Android modules
@@ -207,7 +215,7 @@ jobs:
       with:
         path: ~/Unity/Hub/Editor/2023.1.13f1
         # v2 deliberately creates a fresh complete cache after Android modules are verified.
-        key: UnityEditor-2023.1.13f1-linux-android-x86_64-v2
+        key: UnityEditor-2023.1.13f1-linux-android-${{ inputs.arch }}-v2
         restore-keys: |
           UnityEditor-2023.1.13f1-linux-headless
 
@@ -218,9 +226,9 @@ jobs:
         path: |
           ~/.gradle/caches
           ~/.gradle/wrapper
-        key: Gradle-Unity-2023.1.13f1-android-x86_64-${{ steps.gradle-fingerprint.outputs.hash }}
+        key: Gradle-Unity-2023.1.13f1-android-${{ inputs.arch }}-${{ steps.gradle-fingerprint.outputs.hash }}
         restore-keys: |
-          Gradle-Unity-2023.1.13f1-android-x86_64-
+          Gradle-Unity-2023.1.13f1-android-${{ inputs.arch }}-
 
     - name: Parallel bootstrap - OS libraries, Unity Editor, unity-cli
       shell: bash
@@ -407,7 +415,7 @@ jobs:
       uses: actions/cache/save@v4
       with:
         path: ~/Unity/Hub/Editor/2023.1.13f1
-        key: UnityEditor-2023.1.13f1-linux-android-x86_64-v2
+        key: UnityEditor-2023.1.13f1-linux-android-${{ inputs.arch }}-v2
 
     - name: Verify Unity Personal license
       shell: bash
@@ -455,6 +463,8 @@ jobs:
 
     - name: Build Android APK
       shell: bash
+      env:
+        SOL_ARCH: ${{ inputs.arch }}
       run: |
         set -euo pipefail
 
@@ -566,7 +576,7 @@ jobs:
       uses: actions/cache/save@v4
       with:
         path: Library
-        key: Library-sword-2023.1.13f1-android-x86_64-v2-${{ steps.library-fingerprint.outputs.hash }}
+        key: Library-sword-2023.1.13f1-android-${{ inputs.arch }}-v2-${{ steps.library-fingerprint.outputs.hash }}
 
     - name: Save Gradle dependency cache
       if: success() && steps.gradle-cache.outputs.cache-hit != 'true'
@@ -576,7 +586,7 @@ jobs:
         path: |
           ~/.gradle/caches
           ~/.gradle/wrapper
-        key: Gradle-Unity-2023.1.13f1-android-x86_64-${{ steps.gradle-fingerprint.outputs.hash }}
+        key: Gradle-Unity-2023.1.13f1-android-${{ inputs.arch }}-${{ steps.gradle-fingerprint.outputs.hash }}
 
     - name: Verdict - validate APK
       shell: bash
@@ -611,7 +621,7 @@ jobs:
     - name: Upload Android APK
       uses: actions/upload-artifact@v4
       with:
-        name: sword-of-lotus-android-debug-apk
+        name: sword-of-lotus-android-${{ inputs.arch }}-apk
         path: build/android/SwordOfLotus.apk
         if-no-files-found: error
         retention-days: 14
