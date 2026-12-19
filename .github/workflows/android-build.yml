@@ -1,0 +1,635 @@
+name: Android APK Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_reason:
+        description: "Reason for this build"
+        required: false
+        default: "Manual Android debug build"
+      source_ref:
+        description: "Branch of the private source repository to build"
+        required: false
+        default: "ci/final-workflow"
+
+permissions:
+  contents: read
+concurrency:
+  group: sword-of-lotus-android-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Unity 2023.1.13f1 Android x86_64 APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+    - name: Checkout project
+      uses: actions/checkout@v4
+      with:
+        repository: zgrzgr8383-bot/sword-of-lotus-android
+        ref: ${{ inputs.source_ref }}
+        token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+
+    # This runs before Unity opens the project. The first AssetDatabase refresh
+    # occurs during startup, before an executeMethod can run.
+    - name: Enable Unity parallel import before first project open
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        SETTINGS="$GITHUB_WORKSPACE/ProjectSettings/EditorSettings.asset"
+        if [[ ! -f "$SETTINGS" ]]; then
+          echo "::error::ProjectSettings/EditorSettings.asset is missing. Refusing to generate a replacement and risk overwriting project defaults. Track this Unity project settings file in the repository."
+          exit 1
+        fi
+
+        python3 - "$SETTINGS" <<'PYCODE'
+        from pathlib import Path
+        import re
+        import sys
+
+        path = Path(sys.argv[1])
+        text = path.read_text(encoding="utf-8")
+        key = re.compile(r"(?m)^([ \t]*)m_RefreshImportMode[ \t]*:[^\r\n]*$")
+        matches = list(key.finditer(text))
+        if len(matches) > 1:
+            raise SystemExit("EditorSettings.asset contains duplicate m_RefreshImportMode entries")
+
+        if matches:
+            match = matches[0]
+            indent = match.group(1)
+            replacement = indent + "m_RefreshImportMode: 1  # OutOfProcessPerQueue"
+            text = text[:match.start()] + replacement + text[match.end():]
+        else:
+            anchor = re.search(r"(?m)^([ \t]*)m_AssetPipelineMode[ \t]*:[^\r\n]*$", text)
+            if anchor is None:
+                anchor = re.search(r"(?m)^([ \t]*)serializedVersion[ \t]*:[ \t]*\d+[^\r\n]*$", text)
+            if anchor is None:
+                raise SystemExit("Could not find a safe insertion point in EditorSettings.asset")
+            indent = anchor.group(1)
+            newline = "\r\n" if "\r\n" in text else "\n"
+            pos = anchor.end()
+            text = text[:pos] + newline + indent + "m_RefreshImportMode: 1  # OutOfProcessPerQueue" + text[pos:]
+
+        values = re.findall(r"(?m)^[ \t]*m_RefreshImportMode[ \t]*:[ \t]*([0-9]+)", text)
+        if values != ["1"]:
+            raise SystemExit(f"Expected exactly one m_RefreshImportMode: 1 entry; got {values}")
+        path.write_text(text, encoding="utf-8")
+        print(f"Set {path}: m_RefreshImportMode: 1 (OutOfProcessPerQueue)")
+        PYCODE
+
+    # Compute once and reuse the same content hash for restore and save.
+    - name: Compute Unity Library cache fingerprint
+      id: library-fingerprint
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        HASH="${{ hashFiles('Assets/**', 'Packages/**', 'ProjectSettings/**') }}"
+        if [[ -z "$HASH" ]]; then
+          echo "::error::Unity Library cache fingerprint is empty."
+          exit 1
+        fi
+        echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+        echo "Unity Library fingerprint: $HASH"
+
+    - name: Compute Gradle dependency cache fingerprint
+      id: gradle-fingerprint
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        HASH="${{ hashFiles('Packages/manifest.json', 'Packages/packages-lock.json', 'ProjectSettings/ProjectSettings.asset', 'Assets/Plugins/Android/**') }}"
+        if [[ -z "$HASH" ]]; then
+          echo "::error::Gradle dependency cache fingerprint is empty."
+          exit 1
+        fi
+        echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+        echo "Gradle dependency fingerprint: $HASH"
+
+      # Disk cleanup copied verbatim from import-direct.yml
+    - name: Free disk space before cache restore
+      shell: bash
+      env:
+        CLEAN_ACTTOOLCACHE: "1"
+      run: |
+        set -Eeuo pipefail
+        echo "========== DISK BEFORE CLEANUP =========="
+        df -h "$GITHUB_WORKSPACE"
+
+        is_in_path() {
+          local target="${1%/}" entry
+          IFS=':' read -ra entries <<< "${PATH:-}"
+          for entry in "${entries[@]}"; do
+            entry="${entry%/}"
+            [[ "$entry" == "$target" || "$entry" == "$target/"* ]] && return 0
+          done
+          return 1
+        }
+
+        safe_remove() {
+          local target="$1"
+          [[ -e "$target" ]] || return 0
+          if is_in_path "$target"; then
+            echo "KEEP active PATH directory: $target"
+            return 0
+          fi
+          echo "Removing $target"
+          sudo rm -rf -- "$target"
+        }
+
+        # Preserve Java selected by the runner and Unity's embedded OpenJDK.
+        JAVA_REAL="$(command -v java 2>/dev/null || true)"
+        if [[ -n "$JAVA_REAL" ]]; then
+          JAVA_REAL="$(readlink -f "$JAVA_REAL" 2>/dev/null || echo "$JAVA_REAL")"
+        fi
+
+        # Known-safe large directories on the ubuntu-24.04 hosted image.
+        for target in \
+          /usr/share/dotnet \
+          /opt/ghc \
+          /usr/local/share/boost \
+          /opt/hostedtoolcache/CodeQL \
+          /usr/share/swift \
+          /usr/local/share/powershell \
+          /opt/hostedtoolcache/Python \
+          /opt/hostedtoolcache/go \
+          /opt/hostedtoolcache/Ruby \
+          /usr/local/share/chromium \
+          /usr/local/lib/android \
+          /usr/share/miniconda; do
+          safe_remove "$target"
+        done
+
+        for jdk in /usr/lib/jvm/temurin-*-jdk-amd64; do
+          [[ -e "$jdk" ]] || continue
+          if [[ "${JAVA_HOME:-}" == "$jdk"* || "$JAVA_REAL" == "$jdk/"* ]] || is_in_path "$jdk"; then
+            echo "KEEP active JDK: $jdk"
+          else
+            safe_remove "$jdk"
+          fi
+        done
+
+        JAVA_CACHE="/opt/hostedtoolcache/Java_Temurin-Hotspot_jdk"
+        if [[ -e "$JAVA_CACHE" ]]; then
+          if [[ "${JAVA_HOME:-}" == "$JAVA_CACHE"* || "$JAVA_REAL" == "$JAVA_CACHE/"* ]] || is_in_path "$JAVA_CACHE"; then
+            echo "KEEP active Java toolcache: $JAVA_CACHE"
+          else
+            safe_remove "$JAVA_CACHE"
+          fi
+        fi
+
+        sudo docker image prune -af || true
+        sudo apt-get clean
+
+        if [[ "${CLEAN_ACTTOOLCACHE:-0}" == "1" ]]; then
+          safe_remove /opt/acttoolcache
+        else
+          echo "KEEP /opt/acttoolcache (CLEAN_ACTTOOLCACHE is not enabled)"
+        fi
+
+        echo "========== DISK AFTER CLEANUP =========="
+        df -h "$GITHUB_WORKSPACE"
+    - name: Restore Unity Library cache
+      id: library-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: Library
+        # Key tracks actual import inputs, not every commit SHA. Workflow-only or
+        # documentation-only commits therefore reuse the exact same Library cache.
+        key: Library-sword-2023.1.13f1-android-x86_64-v2-${{ steps.library-fingerprint.outputs.hash }}
+        restore-keys: |
+          Library-sword-2023.1.13f1-android-x86_64-v2-
+          Library-sword-2023.1.13f1-android-x86_64-v1-
+          Library-sword-2023.1.13f1-android-arm64-v1-
+
+    - name: Restore Unity Editor with Android modules
+      id: unity-editor-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/Unity/Hub/Editor/2023.1.13f1
+        # v2 deliberately creates a fresh complete cache after Android modules are verified.
+        key: UnityEditor-2023.1.13f1-linux-android-x86_64-v2
+        restore-keys: |
+          UnityEditor-2023.1.13f1-linux-headless
+
+    - name: Restore Gradle dependency cache
+      id: gradle-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ~/.gradle/caches
+          ~/.gradle/wrapper
+        key: Gradle-Unity-2023.1.13f1-android-x86_64-${{ steps.gradle-fingerprint.outputs.hash }}
+        restore-keys: |
+          Gradle-Unity-2023.1.13f1-android-x86_64-
+
+    - name: Parallel bootstrap - OS libraries, Unity Editor, unity-cli
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+
+        TMP_DIR="$RUNNER_TEMP/parallel-bootstrap"
+        mkdir -p "$TMP_DIR"
+
+        install_system_libraries() {
+          local libraries=(libxml2.so.2 libgtk-3.so.0 libnss3.so libgbm.so.1 libXtst.so.6 libXss.so.1 libasound.so.2)
+          local missing=()
+          for library in "${libraries[@]}"; do
+            if ! ldconfig -p 2>/dev/null | grep -Fq "$library"; then
+              missing+=("$library")
+            fi
+          done
+          if ((${#missing[@]} == 0)); then
+            echo "All Unity runtime libraries are already resolvable; skipping apt update."
+            return 0
+          fi
+          echo "Some Unity runtime libraries are missing: ${missing[*]}"
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxml2 libgtk-3-0 libnss3 libgbm1 libxtst6 libxss1 libasound2t64
+        }
+
+        install_unity_editor() {
+          curl -fsSL \
+            https://public-cdn.cloud.unity3d.com/hub/prod/cli/install.sh \
+            -o "$TMP_DIR/unity-cli-install.sh"
+
+          UNITY_CLI_CHANNEL=beta bash "$TMP_DIR/unity-cli-install.sh"
+
+          EDITOR="$HOME/Unity/Hub/Editor/2023.1.13f1/Editor/Unity"
+          if [ ! -x "$EDITOR" ]; then
+            "$HOME/.local/bin/unity" install 2023.1.13f1 -y --accept-eula
+          else
+            echo "Unity Editor restored from cache."
+          fi
+
+          test -x "$EDITOR"
+          "$EDITOR" -version || true
+        }
+
+        install_exact_unity_cli() {
+          npm install -g @rage-against-the-pixel/unity-cli@4.2.6
+          command -v unity-cli
+          unity-cli --version
+          unity-cli activate-license --help | grep -E -- '--license|--email|--password|--verbose'
+          unity-cli return-license --help | grep -E -- '--license|--when'
+        }
+
+        # These three tasks touch independent destinations and have no
+        # prerequisite on one another. Run them concurrently on this Runner.
+        install_system_libraries > "$TMP_DIR/system-libraries.log" 2>&1 &
+        PID_SYSTEM=$!
+        install_unity_editor > "$TMP_DIR/unity-editor.log" 2>&1 &
+        PID_EDITOR=$!
+        install_exact_unity_cli > "$TMP_DIR/unity-cli.log" 2>&1 &
+        PID_UNITY_CLI=$!
+
+        set +e
+        wait "$PID_SYSTEM"; STATUS_SYSTEM=$?
+        wait "$PID_EDITOR"; STATUS_EDITOR=$?
+        wait "$PID_UNITY_CLI"; STATUS_UNITY_CLI=$?
+        set -e
+
+        for LOG in \
+          "$TMP_DIR/system-libraries.log" \
+          "$TMP_DIR/unity-editor.log" \
+          "$TMP_DIR/unity-cli.log"; do
+          echo "========== $LOG =========="
+          cat "$LOG"
+        done
+
+        if [ "$STATUS_SYSTEM" -ne 0 ] || \
+           [ "$STATUS_EDITOR" -ne 0 ] || \
+           [ "$STATUS_UNITY_CLI" -ne 0 ]; then
+          echo "::error::One or more parallel bootstrap tasks failed."
+          echo "system-libraries=$STATUS_SYSTEM editor=$STATUS_EDITOR unity-cli=$STATUS_UNITY_CLI"
+          exit 1
+        fi
+
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        test -x "$HOME/Unity/Hub/Editor/2023.1.13f1/Editor/Unity"
+        command -v unity-cli
+
+    - name: Parallel setup - Unity Personal activation and Android modules
+      shell: bash
+      env:
+        UNITY_USERNAME: ${{ secrets.UNITY_EMAIL }}
+        UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+      run: |
+        set -Eeuo pipefail
+
+        TMP_DIR="$RUNNER_TEMP/parallel-unity-setup"
+        mkdir -p "$TMP_DIR"
+
+        if [ -z "${UNITY_USERNAME:-}" ]; then
+          echo "::error::UNITY_EMAIL secret is empty."
+          exit 1
+        fi
+        if [ -z "${UNITY_PASSWORD:-}" ]; then
+          echo "::error::UNITY_PASSWORD secret is empty."
+          exit 1
+        fi
+
+        activate_personal_license() {
+          unity-cli activate-license \
+            --license personal \
+            --email "$UNITY_USERNAME" \
+            --password "$UNITY_PASSWORD" \
+            --verbose
+        }
+
+        install_android_build_support() {
+          EDITOR_VERSION="2023.1.13f1"
+          EDITOR_DIR="$HOME/Unity/Hub/Editor/$EDITOR_VERSION"
+          ANDROID_DIR="$EDITOR_DIR/Editor/Data/PlaybackEngines/AndroidPlayer"
+          ANDROID_SDK="$ANDROID_DIR/SDK"
+          ANDROID_NDK="$ANDROID_DIR/NDK"
+          ANDROID_JDK="$ANDROID_DIR/OpenJDK"
+
+          if [[ -d "$ANDROID_DIR" && -d "$ANDROID_SDK" && -d "$ANDROID_NDK" && -d "$ANDROID_JDK" ]]; then
+            echo "Complete Android Build Support cache hit; skipping module download."
+          else
+            echo "Android module set is incomplete; installing the full module group."
+            "$HOME/.local/bin/unity" install-modules \
+              --editor-version "$EDITOR_VERSION" \
+              -m android --cm -y --accept-eula --retries 2
+          fi
+
+          test -d "$ANDROID_DIR"
+          test -d "$ANDROID_SDK"
+          test -d "$ANDROID_NDK"
+          test -d "$ANDROID_JDK"
+          ls -lah "$ANDROID_DIR" | head -20
+        }
+
+        # Activation writes the Unity license state; module installation writes
+        # beneath the Editor installation. They are independent once the
+        # Editor and both CLI tools are installed.
+        activate_personal_license > "$TMP_DIR/license-activation.log" 2>&1 &
+        PID_LICENSE=$!
+        install_android_build_support > "$TMP_DIR/android-modules.log" 2>&1 &
+        PID_ANDROID=$!
+
+        set +e
+        wait "$PID_LICENSE"; STATUS_LICENSE=$?
+        wait "$PID_ANDROID"; STATUS_ANDROID=$?
+        set -e
+
+        for LOG in \
+          "$TMP_DIR/license-activation.log" \
+          "$TMP_DIR/android-modules.log"; do
+          echo "========== $LOG =========="
+          cat "$LOG"
+        done
+
+        if [ "$STATUS_LICENSE" -ne 0 ] || [ "$STATUS_ANDROID" -ne 0 ]; then
+          echo "::error::Parallel Unity setup failed."
+          echo "license-activation=$STATUS_LICENSE android-modules=$STATUS_ANDROID"
+          exit 1
+        fi
+
+    - name: Verify complete Android Build Support
+      id: verify-android-modules
+      if: always()
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        EDITOR_DIR="$HOME/Unity/Hub/Editor/2023.1.13f1"
+        ANDROID_DIR="$EDITOR_DIR/Editor/Data/PlaybackEngines/AndroidPlayer"
+        test -x "$EDITOR_DIR/Editor/Unity"
+        test -d "$ANDROID_DIR/SDK"
+        test -d "$ANDROID_DIR/NDK"
+        test -d "$ANDROID_DIR/OpenJDK"
+        echo "Complete Unity Android Editor installation verified."
+
+    - name: Save complete Unity Android Editor cache
+      if: always() && steps.verify-android-modules.outcome == 'success' && steps.unity-editor-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: ~/Unity/Hub/Editor/2023.1.13f1
+        key: UnityEditor-2023.1.13f1-linux-android-x86_64-v2
+
+    - name: Verify Unity Personal license
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        echo "Searching for Unity license files..."
+
+        mapfile -t LICENSE_FILES < <(
+          find "$HOME" \
+            -type f \
+            -name 'Unity_lic.ulf' \
+            -size +0c \
+            -print
+        )
+
+        if [ "${#LICENSE_FILES[@]}" -eq 0 ]; then
+          echo "::error::Unity_lic.ulf is missing or empty."
+          find "$HOME" -type f -name '*.ulf' -print
+          exit 1
+        fi
+
+        echo "Found license file(s):"
+
+        for LICENSE_FILE in "${LICENSE_FILES[@]}"; do
+          ls -lh "$LICENSE_FILE"
+        done
+
+        echo "Checking Unity license status..."
+
+        STATUS="$(unity license status 2>&1)" || {
+          echo "$STATUS"
+          echo "::error::Unity license status command failed."
+          exit 1
+        }
+
+        echo "$STATUS"
+
+        if ! grep -qi "Unity Personal" <<< "$STATUS"; then
+          echo "::error::Unity Personal license is not active."
+          exit 1
+        fi
+
+        echo "Unity Personal license verification passed."
+
+    - name: Build Android APK
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        EDITOR="$HOME/Unity/Hub/Editor/2023.1.13f1/Editor/Unity"
+        LOG="$GITHUB_WORKSPACE/editor.log"
+
+        test -x "$EDITOR"
+        test -f "$GITHUB_WORKSPACE/Assets/Editor/AndroidBuild.cs"
+
+        echo "========== ANDROID BUILD =========="
+
+        # Match Unity's JobQueue worker count to the actual runner CPU allocation.
+        # This adapts to 2-vCPU private-repo or 4-vCPU public-repo standard runners.
+        CPU_COUNT="$(nproc)"
+        MEMORY_GB="$(awk '/MemTotal/ {printf "%.1f", $2/1024/1024}' /proc/meminfo)"
+        # Keep one logical CPU available for the main Editor/Gradle and OS services.
+        UNITY_WORKERS="$(( CPU_COUNT > 1 ? CPU_COUNT - 1 : 1 ))"
+        export GRADLE_USER_HOME="$HOME/.gradle"
+        echo "Runner CPU count: $CPU_COUNT"
+        echo "Runner memory: ${MEMORY_GB} GiB"
+        echo "Unity JobQueue workers: $UNITY_WORKERS"
+        echo "Unity AssetDatabase import mode: OutOfProcessPerQueue (set before Editor startup)"
+        echo "Gradle user home: $GRADLE_USER_HOME"
+
+        # Run Unity without aborting on its exit code: on failure we
+        # print the disk state and the failure lines from the log into
+        # the job log itself (run 48346337410 lost its editor.log
+        # artifact when the runner worker crashed, leaving no evidence).
+        set +e
+
+        "$EDITOR" \
+          -batchmode \
+          -nographics \
+          -job-worker-count "$UNITY_WORKERS" \
+          -buildTarget Android \
+          -quit \
+          -projectPath "$GITHUB_WORKSPACE" \
+          -executeMethod AndroidBuild.Build \
+          -logFile "$LOG"
+
+        UNITY_EXIT=$?
+
+        set -e
+
+        echo "Unity Android build process exited with code $UNITY_EXIT."
+
+        echo "========== DISK AFTER BUILD =========="
+        df -h
+        df -i
+
+        echo "Checking compiler errors..."
+
+        if grep -nE 'error CS[0-9]+' "$LOG"; then
+          echo "::error::C# compilation errors detected."
+        fi
+
+        if [ "$UNITY_EXIT" -ne 0 ]; then
+          echo "========== GRADLE/BUILD FAILURE CONTEXT =========="
+          grep -n -A 12 "FAILURE: Build failed" "$LOG" || true
+          grep -n "What went wrong" -A 4 "$LOG" || true
+          grep -n "Exception: Android build failed" "$LOG" || true
+          echo "========== LOG TAIL =========="
+          tail -40 "$LOG" || true
+          exit "$UNITY_EXIT"
+        fi
+
+        test -s "$GITHUB_WORKSPACE/build/android/SwordOfLotus.apk"
+
+        echo "APK build completed."
+
+    - name: Return Unity Personal license seat
+      id: return-license
+      if: always()
+      continue-on-error: true
+      shell: bash
+      run: |
+        set +e
+
+        echo "Returning Unity Personal license..."
+
+        if ! command -v unity-cli >/dev/null 2>&1; then
+          echo "::warning::unity-cli executable not found."
+          exit 0
+        fi
+
+        echo "unity-cli version:"
+        unity-cli --version
+
+        echo "unity-cli executable:"
+        command -v unity-cli
+
+        unity-cli return-license \
+          --license personal \
+          --when always
+
+        RESULT=$?
+
+        if [ "$RESULT" -eq 0 ]; then
+          echo "Unity Personal license returned successfully."
+        else
+          echo "::error::Unity license return failed with exit code $RESULT."
+        fi
+
+        exit "$RESULT"
+
+    - name: Save Unity Library cache
+      if: success() && steps.library-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: Library
+        key: Library-sword-2023.1.13f1-android-x86_64-v2-${{ steps.library-fingerprint.outputs.hash }}
+
+    - name: Save Gradle dependency cache
+      if: success() && steps.gradle-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          ~/.gradle/caches
+          ~/.gradle/wrapper
+        key: Gradle-Unity-2023.1.13f1-android-x86_64-${{ steps.gradle-fingerprint.outputs.hash }}
+
+    - name: Verdict - validate APK
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        APK="$GITHUB_WORKSPACE/build/android/SwordOfLotus.apk"
+
+        echo "========== BUILD VERDICT =========="
+
+        if [ ! -f "$APK" ]; then
+          echo "::error::APK file does not exist."
+          exit 1
+        fi
+
+        if [ ! -s "$APK" ]; then
+          echo "::error::APK file is empty."
+          exit 1
+        fi
+
+        echo "APK exists."
+        ls -lh "$APK"
+
+        echo "APK SHA256:"
+        sha256sum "$APK"
+
+        echo "APK size:"
+        stat -c '%s bytes' "$APK"
+
+        echo "BUILD VERDICT: PASS"
+
+    - name: Upload Android APK
+      uses: actions/upload-artifact@v4
+      with:
+        name: sword-of-lotus-android-debug-apk
+        path: build/android/SwordOfLotus.apk
+        if-no-files-found: error
+        retention-days: 14
+
+    - name: Upload editor log
+      uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: editor-log
+        path: editor.log
+        if-no-files-found: warn
+        retention-days: 14
+
+    # Keep APK/log uploads available even if license return fails, then fail the
+    # workflow explicitly so a seat-release problem cannot be silently ignored.
+    - name: Enforce Unity Personal license return
+      if: always() && steps.return-license.outcome == 'failure'
+      shell: bash
+      run: |
+        echo "::error::Unity Personal license return failed. Check the preceding return-license step before starting another build."
+        exit 1
