@@ -511,8 +511,14 @@ jobs:
         ZC_ARCH: ${{ inputs.arch }}
       run: |
         set -Eeuo pipefail
-        echo "Assembling diagnostic project at $PROJECT_DIR (arch $ZC_ARCH)"
-        python3 "$RUNNER_TEMP/assemble-diag.py" --project "$PROJECT_DIR" --arch "$ZC_ARCH"
+        echo "Assembling diagnostic project from $PROJECT_DIR (arch $ZC_ARCH)"
+        # Script refuses in-place transform of a pristine export path
+        # (project-yaml/ExportedProject); assemble to a separate out dir
+        # and point subsequent steps at it.
+        DIAG_DIR="$GITHUB_WORKSPACE/zhen-diag"
+        python3 "$RUNNER_TEMP/assemble-diag.py" --project "$PROJECT_DIR" --arch "$ZC_ARCH" --out "$DIAG_DIR"
+        echo "PROJECT_DIR=$DIAG_DIR" >> "$GITHUB_ENV"
+        PROJECT_DIR="$DIAG_DIR"
         test -f "$PROJECT_DIR/Assets/Editor/ZcDiagBuild.cs" || {
           echo "::error::Assembly script did not produce Assets/Editor/ZcDiagBuild.cs (contract violation)."
           exit 1
@@ -653,7 +659,7 @@ jobs:
       uses: actions/upload-artifact@v4
       with:
         name: zhen-caixiang-diag-${{ inputs.arch }}-apk
-        path: zhen/project-yaml/ExportedProject/build/android/ZhenCaixiang-diag.apk
+        path: zhen-diag/build/android/ZhenCaixiang-diag.apk
         if-no-files-found: error
         retention-days: 14
 
