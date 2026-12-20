@@ -1,0 +1,66 @@
+name: Zhen Caixiang Token Probe
+
+# Manual only. Never add pull_request: this repo is public and the probe
+# uses PRIVATE_REPO_TOKEN against a private repository.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zhen-token-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: Probe PRIVATE_REPO_TOKEN against zhen-caixiang-android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: List releases and products assets (names and sizes only)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -uo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::PRIVATE_REPO_TOKEN secret is empty."
+            exit 1
+          fi
+          API="https://api.github.com/repos/zgrzgr8383-bot/zhen-caixiang-android/releases?per_page=100"
+          HTTP=$(curl -sS -o /tmp/releases.json -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" "$API")
+          echo "GET releases HTTP $HTTP"
+          if [ "$HTTP" != "200" ]; then
+            echo "::error::Token cannot list releases (HTTP $HTTP). Body message:"
+            jq -r '.message // "no message"' /tmp/releases.json 2>/dev/null || head -c 500 /tmp/releases.json
+            exit 1
+          fi
+          echo "=== Releases ==="
+          jq -r '.[] | "tag=\(.tag_name) draft=\(.draft) assets=\(.assets|length)"' /tmp/releases.json
+          echo "=== products assets (name size) ==="
+          jq -r '.[] | select(.tag_name=="products") | .assets[] | "\(.name) \(.size)"' /tmp/releases.json | sort
+          COUNT=$(jq '[.[]|select(.tag_name=="products")|.assets[]|select(.name|test("^project\\.tar\\.part[0-9]+$"))]|length' /tmp/releases.json)
+          TOTAL=$(jq '[.[]|select(.tag_name=="products")|.assets[]|select(.name|test("^project\\.tar\\.part[0-9]+$"))|.size]|add' /tmp/releases.json)
+          echo "project.tar parts: $COUNT total_bytes: $TOTAL"
+          if [ "$COUNT" != "24" ]; then
+            echo "::error::Expected 24 project.tar parts, got $COUNT"
+            exit 1
+          fi
+          # Prove asset bytes are readable, not just metadata: 1-byte range
+          # request on the small checksum asset. Status only, no content.
+          ASSET_ID=$(jq -r '.[]|select(.tag_name=="products")|.assets[]|select(.name=="upload300.sha256")|.id' /tmp/releases.json)
+          echo "upload300.sha256 asset id present: $([ -n "$ASSET_ID" ] && [ "$ASSET_ID" != "null" ] && echo yes || echo no)"
+          DL_HTTP=$(curl -sS -L -r 0-0 -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/octet-stream" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/zgrzgr8383-bot/zhen-caixiang-android/releases/assets/$ASSET_ID")
+          echo "GET asset byte-range HTTP $DL_HTTP"
+          case "$DL_HTTP" in
+            200|206) echo "PROBE PASS: token can list releases and download products assets." ;;
+            *) echo "::error::Asset download failed HTTP $DL_HTTP"; exit 1 ;;
+          esac
