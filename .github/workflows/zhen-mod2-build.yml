@@ -1,0 +1,660 @@
+# 《真菜香》模块包二构建 workflow（Title 真实场景+UI/TMP+后处理 24 shader）
+#
+# 同诊断包流水线：拉私有仓库 products Release 的 project.tar 24 分卷拼全工程，
+# runner 上跑 scripts/assemble-mod2.py 组装 Title 闭包工程（SystemManager 链不拖入），
+# Unity 2022.3.62f2 打 x86_64 APK，InstaBox 验。判读标准见 mod2-report.md。
+# 组装脚本契约：python3 assemble-mod2.py --project <ExportedProject> --arch <arch> --out <dir>，
+# 写入 Assets/Editor/ZcMod2Build.cs（ZcMod2Build.Build()），env 读 ZC_ARCH/ZC_KEYSTORE_*，
+# 输出 <project>/build/android/ZhenCaixiang-mod2.apk。keystore 解码后只打印 sha256 哈希核对备份。
+# Secrets（sword-ci）：UNITY_EMAIL / UNITY_PASSWORD / PRIVATE_REPO_TOKEN /
+#   ZC_KEYSTORE_BASE64 / ZC_KEYSTORE_PASSWORD / ZC_KEY_ALIAS / ZC_KEY_PASSWORD。
+# 公开仓库只放 workflow，绝不加 pull_request 触发。
+
+name: Zhen Caixiang Mod2 Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_reason:
+        description: "Reason for this build"
+        required: false
+        default: "Manual Zhen Caixiang module-2 build"
+      arch:
+        description: "Target architecture (x86_64 = InstaBox mod2, arm64 = real device)"
+        required: false
+        type: choice
+        default: "x86_64"
+        options:
+          - x86_64
+          - arm64
+      assemble_script_path:
+        description: "Assembly script path inside private zhen repo"
+        required: false
+        default: "scripts/assemble-mod2.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zhen-caixiang-mod2-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Unity 2022.3.62f2 Android ${{ inputs.arch }} Mod2 APK
+    runs-on: ubuntu-24.04
+    # 照搬玉莲之剑经验：冷轮导入是最大变量，超时给足避免中途被杀丢日志；
+    # 诊断包预期冷轮 20-40 分钟（build-plan §4），超时只是保险丝。
+    timeout-minutes: 350
+    env:
+      UNITY_VERSION: "2022.3.62f2"
+      PRIVATE_REPO: "zgrzgr8383-bot/zhen-caixiang-android"
+    steps:
+    # Fast-fail before burning runner time: prove the token can read the
+    # private repo and enumerate the exact assets we will download.
+    - name: Preflight - token and products release assets
+      shell: bash
+      env:
+        GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+      run: |
+        set -uo pipefail
+        if [ -z "${GH_TOKEN:-}" ]; then
+          echo "::error::PRIVATE_REPO_TOKEN secret is empty."
+          exit 1
+        fi
+        HTTP=$(curl -sS -o "$RUNNER_TEMP/releases.json" -w '%{http_code}' \
+          -H "Authorization: Bearer $GH_TOKEN" \
+          -H "Accept: application/vnd.github+json" \
+          -H "X-GitHub-Api-Version: 2022-11-28" \
+          "https://api.github.com/repos/$PRIVATE_REPO/releases?per_page=100")
+        echo "GET releases HTTP $HTTP"
+        if [ "$HTTP" != "200" ]; then
+          echo "::error::PRIVATE_REPO_TOKEN cannot read $PRIVATE_REPO (HTTP $HTTP)."
+          echo "Fix: repo owner must add this repository (Contents: Read) to the"
+          echo "fine-grained PAT behind PRIVATE_REPO_TOKEN, keeping the existing"
+          echo "sword-of-lotus-android access, then re-run zhen-token-probe.yml."
+          exit 1
+        fi
+        jq -r '.[] | select(.tag_name=="products") | .assets[]
+               | select(.name=="upload300.sha256" or (.name|test("^project\\.tar\\.part[0-9]+$")))
+               | "\(.id) \(.name) \(.size)"' "$RUNNER_TEMP/releases.json" \
+          | sort -k2 > "$RUNNER_TEMP/assets.txt"
+        COUNT=$(grep -c 'project\.tar\.part' "$RUNNER_TEMP/assets.txt" || true)
+        echo "project.tar parts listed: $COUNT"
+        cat "$RUNNER_TEMP/assets.txt"
+        if [ "$COUNT" != "24" ]; then
+          echo "::error::Expected 24 project.tar parts in products release, got $COUNT"
+          exit 1
+        fi
+
+    # Disk cleanup copied from sword-of-lotus android-build.yml (proven).
+    # This build needs 25 GB+: project 6.9 GiB + tar parts 6.87 GiB +
+    # Library + Editor cache restore + APK.
+    - name: Free disk space before cache restore
+      shell: bash
+      env:
+        CLEAN_ACTTOOLCACHE: "1"
+      run: |
+        set -Eeuo pipefail
+        echo "========== DISK BEFORE CLEANUP =========="
+        df -h "$GITHUB_WORKSPACE"
+
+        is_in_path() {
+          local target="${1%/}" entry
+          IFS=':' read -ra entries <<< "${PATH:-}"
+          for entry in "${entries[@]}"; do
+            entry="${entry%/}"
+            [[ "$entry" == "$target" || "$entry" == "$target/"* ]] && return 0
+          done
+          return 1
+        }
+
+        safe_remove() {
+          local target="$1"
+          [[ -e "$target" ]] || return 0
+          if is_in_path "$target"; then
+            echo "KEEP active PATH directory: $target"
+            return 0
+          fi
+          echo "Removing $target"
+          sudo rm -rf -- "$target"
+        }
+
+        JAVA_REAL="$(command -v java 2>/dev/null || true)"
+        if [[ -n "$JAVA_REAL" ]]; then
+          JAVA_REAL="$(readlink -f "$JAVA_REAL" 2>/dev/null || echo "$JAVA_REAL")"
+        fi
+
+        for target in \
+          /usr/share/dotnet \
+          /opt/ghc \
+          /usr/local/share/boost \
+          /opt/hostedtoolcache/CodeQL \
+          /usr/share/swift \
+          /usr/local/share/powershell \
+          /opt/hostedtoolcache/Python \
+          /opt/hostedtoolcache/go \
+          /opt/hostedtoolcache/Ruby \
+          /usr/local/share/chromium \
+          /usr/local/lib/android \
+          /usr/share/miniconda; do
+          safe_remove "$target"
+        done
+
+        for jdk in /usr/lib/jvm/temurin-*-jdk-amd64; do
+          [[ -e "$jdk" ]] || continue
+          if [[ "${JAVA_HOME:-}" == "$jdk"* || "$JAVA_REAL" == "$jdk/"* ]] || is_in_path "$jdk"; then
+            echo "KEEP active JDK: $jdk"
+          else
+            safe_remove "$jdk"
+          fi
+        done
+
+        JAVA_CACHE="/opt/hostedtoolcache/Java_Temurin-Hotspot_jdk"
+        if [[ -e "$JAVA_CACHE" ]]; then
+          if [[ "${JAVA_HOME:-}" == "$JAVA_CACHE"* || "$JAVA_REAL" == "$JAVA_CACHE/"* ]] || is_in_path "$JAVA_CACHE"; then
+            echo "KEEP active Java toolcache: $JAVA_CACHE"
+          else
+            safe_remove "$JAVA_CACHE"
+          fi
+        fi
+
+        sudo docker image prune -af || true
+        sudo apt-get clean
+
+        if [[ "${CLEAN_ACTTOOLCACHE:-0}" == "1" ]]; then
+          safe_remove /opt/acttoolcache
+        else
+          echo "KEEP /opt/acttoolcache (CLEAN_ACTTOOLCACHE is not enabled)"
+        fi
+
+        echo "========== DISK AFTER CLEANUP =========="
+        df -h "$GITHUB_WORKSPACE"
+
+    # Editor cache only, arch-independent key (sword lesson: per-arch keys
+    # duplicated a multi-GB cache). Library is NOT cached on the first
+    # rounds: expected 6-12 GB, Editor+Library would blow the 10 GB repo
+    # cache budget and evict everything. Measure Library size in the
+    # verdict step first, then decide (build-plan §4).
+    - name: Restore Unity Editor with Android modules
+      id: unity-editor-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/Unity/Hub/Editor/2022.3.62f2
+        key: unity-2022.3.62f2-android-v1
+        restore-keys: |
+          unity-2022.3.62f2-android-
+
+    - name: Restore Gradle dependency cache
+      id: gradle-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ~/.gradle/caches
+          ~/.gradle/wrapper
+        key: Gradle-Unity-2022.3.62f2-android-v1
+        restore-keys: |
+          Gradle-Unity-2022.3.62f2-android-
+
+    # Single job, concurrent bootstrap (sword experience): project download,
+    # Editor install, unity-cli and OS libraries touch independent paths.
+    - name: Parallel bootstrap - project download, Unity Editor, unity-cli, OS libraries
+      shell: bash
+      env:
+        GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        ASSEMBLE_SCRIPT_PATH: ${{ inputs.assemble_script_path }}
+      run: |
+        set -Eeuo pipefail
+        TMP_DIR="$RUNNER_TEMP/parallel-bootstrap"
+        PARTS_DIR="$RUNNER_TEMP/project-parts"
+        mkdir -p "$TMP_DIR" "$PARTS_DIR"
+
+        download_project() {
+          # 24 parts + checksum manifest, 4-way parallel. Asset API with
+          # octet-stream; -L follows the signed redirect (auth header is
+          # dropped by curl on cross-host redirect, which is correct).
+          download_one() {
+            local id="$1" name="$2"
+            curl -fsSL --retry 3 --retry-delay 5 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/octet-stream" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -o "$PARTS_DIR/$name" \
+              "https://api.github.com/repos/$PRIVATE_REPO/releases/assets/$id"
+            echo "downloaded $name $(stat -c %s "$PARTS_DIR/$name") bytes"
+          }
+          export GH_TOKEN PRIVATE_REPO PARTS_DIR
+          export -f download_one
+          awk '{print $1, $2}' "$RUNNER_TEMP/assets.txt" \
+            | xargs -P 4 -L 1 bash -c 'download_one "$@"' _
+          cd "$PARTS_DIR"
+          grep 'project\.tar\.part' upload300.sha256 > project-parts.sha256
+          echo "Verifying sha256 of 24 parts..."
+          sha256sum -c project-parts.sha256
+          echo "All parts sha256 OK. Concatenating..."
+          cat project.tar.part000 project.tar.part001 project.tar.part002 \
+              project.tar.part003 project.tar.part004 project.tar.part005 \
+              project.tar.part006 project.tar.part007 project.tar.part008 \
+              project.tar.part009 project.tar.part010 project.tar.part011 \
+              project.tar.part012 project.tar.part013 project.tar.part014 \
+              project.tar.part015 project.tar.part016 project.tar.part017 \
+              project.tar.part018 project.tar.part019 project.tar.part020 \
+              project.tar.part021 project.tar.part022 project.tar.part023 \
+              > "$RUNNER_TEMP/project.tar"
+          rm -f project.tar.part*
+          mkdir -p "$GITHUB_WORKSPACE/zhen"
+          tar xf "$RUNNER_TEMP/project.tar" -C "$GITHUB_WORKSPACE/zhen"
+          rm -f "$RUNNER_TEMP/project.tar"
+          test -f "$GITHUB_WORKSPACE/zhen/project-yaml/ExportedProject/ProjectSettings/ProjectVersion.txt"
+          grep -i editorVersion \
+            "$GITHUB_WORKSPACE/zhen/project-yaml/ExportedProject/ProjectSettings/ProjectVersion.txt"
+          du -sh "$GITHUB_WORKSPACE/zhen/project-yaml/ExportedProject"
+        }
+
+        fetch_assemble_script() {
+          HTTP=$(curl -sS -o "$RUNNER_TEMP/assemble-mod2.py" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$PRIVATE_REPO/contents/$ASSEMBLE_SCRIPT_PATH")
+          echo "GET $ASSEMBLE_SCRIPT_PATH HTTP $HTTP"
+          if [ "$HTTP" != "200" ]; then
+            echo "::error::Assembly script $ASSEMBLE_SCRIPT_PATH not readable in $PRIVATE_REPO (HTTP $HTTP)."
+            exit 1
+          fi
+          python3 -m py_compile "$RUNNER_TEMP/assemble-mod2.py"
+          echo "Assembly script fetched: $(stat -c %s "$RUNNER_TEMP/assemble-mod2.py") bytes"
+        }
+
+        install_system_libraries() {
+          local libraries=(libxml2.so.2 libgtk-3.so.0 libnss3.so libgbm.so.1 libXtst.so.6 libXss.so.1 libasound.so.2)
+          local missing=()
+          for library in "${libraries[@]}"; do
+            if ! ldconfig -p 2>/dev/null | grep -Fq "$library"; then
+              missing+=("$library")
+            fi
+          done
+          if ((${#missing[@]} == 0)); then
+            echo "All Unity runtime libraries are already resolvable; skipping apt update."
+            return 0
+          fi
+          echo "Some Unity runtime libraries are missing: ${missing[*]}"
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxml2 libgtk-3-0 libnss3 libgbm1 libxtst6 libxss1 libasound2t64
+        }
+
+        install_unity_editor() {
+          curl -fsSL \
+            https://public-cdn.cloud.unity3d.com/hub/prod/cli/install.sh \
+            -o "$TMP_DIR/unity-cli-install.sh"
+          UNITY_CLI_CHANNEL=beta bash "$TMP_DIR/unity-cli-install.sh"
+          EDITOR="$HOME/Unity/Hub/Editor/$UNITY_VERSION/Editor/Unity"
+          if [ ! -x "$EDITOR" ]; then
+            "$HOME/.local/bin/unity" install "$UNITY_VERSION" -y --accept-eula
+          else
+            echo "Unity Editor restored from cache."
+          fi
+          test -x "$EDITOR"
+          "$EDITOR" -version || true
+        }
+
+        install_exact_unity_cli() {
+          npm install -g @rage-against-the-pixel/unity-cli@4.2.6
+          command -v unity-cli
+          unity-cli --version
+          unity-cli activate-license --help | grep -E -- '--license|--email|--password|--verbose'
+          unity-cli return-license --help | grep -E -- '--license|--when'
+        }
+
+        download_project > "$TMP_DIR/project-download.log" 2>&1 &
+        PID_PROJECT=$!
+        fetch_assemble_script > "$TMP_DIR/assemble-script.log" 2>&1 &
+        PID_SCRIPT=$!
+        install_system_libraries > "$TMP_DIR/system-libraries.log" 2>&1 &
+        PID_SYSTEM=$!
+        install_unity_editor > "$TMP_DIR/unity-editor.log" 2>&1 &
+        PID_EDITOR=$!
+        install_exact_unity_cli > "$TMP_DIR/unity-cli.log" 2>&1 &
+        PID_UNITY_CLI=$!
+
+        set +e
+        wait "$PID_PROJECT"; STATUS_PROJECT=$?
+        wait "$PID_SCRIPT"; STATUS_SCRIPT=$?
+        wait "$PID_SYSTEM"; STATUS_SYSTEM=$?
+        wait "$PID_EDITOR"; STATUS_EDITOR=$?
+        wait "$PID_UNITY_CLI"; STATUS_UNITY_CLI=$?
+        set -e
+
+        for LOG in \
+          "$TMP_DIR/project-download.log" \
+          "$TMP_DIR/assemble-script.log" \
+          "$TMP_DIR/system-libraries.log" \
+          "$TMP_DIR/unity-editor.log" \
+          "$TMP_DIR/unity-cli.log"; do
+          echo "========== $LOG =========="
+          cat "$LOG"
+        done
+
+        if [ "$STATUS_PROJECT" -ne 0 ] || [ "$STATUS_SCRIPT" -ne 0 ] || \
+           [ "$STATUS_SYSTEM" -ne 0 ] || [ "$STATUS_EDITOR" -ne 0 ] || \
+           [ "$STATUS_UNITY_CLI" -ne 0 ]; then
+          echo "::error::One or more parallel bootstrap tasks failed."
+          echo "project=$STATUS_PROJECT script=$STATUS_SCRIPT system=$STATUS_SYSTEM editor=$STATUS_EDITOR unity-cli=$STATUS_UNITY_CLI"
+          exit 1
+        fi
+
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        echo "PROJECT_DIR=$GITHUB_WORKSPACE/zhen/project-yaml/ExportedProject" >> "$GITHUB_ENV"
+        test -x "$HOME/Unity/Hub/Editor/$UNITY_VERSION/Editor/Unity"
+        command -v unity-cli
+        df -h "$GITHUB_WORKSPACE"
+
+    - name: Parallel setup - Unity Personal activation and Android modules
+      shell: bash
+      env:
+        UNITY_USERNAME: ${{ secrets.UNITY_EMAIL }}
+        UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+      run: |
+        set -Eeuo pipefail
+        TMP_DIR="$RUNNER_TEMP/parallel-unity-setup"
+        mkdir -p "$TMP_DIR"
+        if [ -z "${UNITY_USERNAME:-}" ]; then
+          echo "::error::UNITY_EMAIL secret is empty."
+          exit 1
+        fi
+        if [ -z "${UNITY_PASSWORD:-}" ]; then
+          echo "::error::UNITY_PASSWORD secret is empty."
+          exit 1
+        fi
+
+        activate_personal_license() {
+          unity-cli activate-license \
+            --license personal \
+            --email "$UNITY_USERNAME" \
+            --password "$UNITY_PASSWORD" \
+            --verbose
+        }
+
+        install_android_build_support() {
+          EDITOR_DIR="$HOME/Unity/Hub/Editor/$UNITY_VERSION"
+          ANDROID_DIR="$EDITOR_DIR/Editor/Data/PlaybackEngines/AndroidPlayer"
+          if [[ -d "$ANDROID_DIR/SDK" && -d "$ANDROID_DIR/NDK" && -d "$ANDROID_DIR/OpenJDK" ]]; then
+            echo "Complete Android Build Support cache hit; skipping module download."
+          else
+            echo "Android module set is incomplete; installing the full module group."
+            "$HOME/.local/bin/unity" install-modules \
+              --editor-version "$UNITY_VERSION" \
+              -m android --cm -y --accept-eula --retries 2
+          fi
+          test -d "$ANDROID_DIR/SDK"
+          test -d "$ANDROID_DIR/NDK"
+          test -d "$ANDROID_DIR/OpenJDK"
+          ls -lah "$ANDROID_DIR" | head -20
+        }
+
+        activate_personal_license > "$TMP_DIR/license-activation.log" 2>&1 &
+        PID_LICENSE=$!
+        install_android_build_support > "$TMP_DIR/android-modules.log" 2>&1 &
+        PID_ANDROID=$!
+
+        set +e
+        wait "$PID_LICENSE"; STATUS_LICENSE=$?
+        wait "$PID_ANDROID"; STATUS_ANDROID=$?
+        set -e
+
+        for LOG in "$TMP_DIR/license-activation.log" "$TMP_DIR/android-modules.log"; do
+          echo "========== $LOG =========="
+          cat "$LOG"
+        done
+
+        if [ "$STATUS_LICENSE" -ne 0 ] || [ "$STATUS_ANDROID" -ne 0 ]; then
+          echo "::error::Parallel Unity setup failed."
+          echo "license-activation=$STATUS_LICENSE android-modules=$STATUS_ANDROID"
+          exit 1
+        fi
+
+    - name: Verify complete Android Build Support and measure Editor cache size
+      id: verify-android-modules
+      if: always()
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        EDITOR_DIR="$HOME/Unity/Hub/Editor/$UNITY_VERSION"
+        ANDROID_DIR="$EDITOR_DIR/Editor/Data/PlaybackEngines/AndroidPlayer"
+        test -x "$EDITOR_DIR/Editor/Unity"
+        test -d "$ANDROID_DIR/SDK"
+        test -d "$ANDROID_DIR/NDK"
+        test -d "$ANDROID_DIR/OpenJDK"
+        echo "Complete Unity Android Editor installation verified."
+        echo "Editor install size (first-round cache measurement):"
+        du -sh "$EDITOR_DIR"
+
+    - name: Save Unity Editor cache
+      if: always() && steps.verify-android-modules.outcome == 'success' && steps.unity-editor-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: ~/Unity/Hub/Editor/2022.3.62f2
+        key: unity-2022.3.62f2-android-v1
+
+    - name: Verify Unity Personal license
+      shell: bash
+      run: |
+        set -euo pipefail
+        mapfile -t LICENSE_FILES < <(
+          find "$HOME" -type f -name 'Unity_lic.ulf' -size +0c -print
+        )
+        if [ "${#LICENSE_FILES[@]}" -eq 0 ]; then
+          echo "::error::Unity_lic.ulf is missing or empty."
+          find "$HOME" -type f -name '*.ulf' -print
+          exit 1
+        fi
+        for LICENSE_FILE in "${LICENSE_FILES[@]}"; do
+          ls -lh "$LICENSE_FILE"
+        done
+        STATUS="$(unity license status 2>&1)" || {
+          echo "$STATUS"
+          echo "::error::Unity license status command failed."
+          exit 1
+        }
+        echo "$STATUS"
+        if ! grep -qi "Unity Personal" <<< "$STATUS"; then
+          echo "::error::Unity Personal license is not active."
+          exit 1
+        fi
+        echo "Unity Personal license verification passed."
+
+    - name: Decode signing keystore
+      shell: bash
+      env:
+        ZC_KEYSTORE_BASE64: ${{ secrets.ZC_KEYSTORE_BASE64 }}
+      run: |
+        set -euo pipefail
+        if [ -z "${ZC_KEYSTORE_BASE64:-}" ]; then
+          echo "::error::ZC_KEYSTORE_BASE64 secret is empty."
+          exit 1
+        fi
+        printf '%s' "$ZC_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/zhen-caixiang.keystore"
+        test -s "$RUNNER_TEMP/zhen-caixiang.keystore"
+        echo "Keystore decoded to RUNNER_TEMP (size $(stat -c %s "$RUNNER_TEMP/zhen-caixiang.keystore") bytes)"
+        echo "Keystore sha256 (hash only): $(sha256sum "$RUNNER_TEMP/zhen-caixiang.keystore" | awk '{print $1}')"
+
+    # Assembly runs on the CI copy only; the original project is untouched.
+    # Parallel import must be set before Unity first opens the project
+    # (sword lesson); the script sets it, this step double-checks.
+    - name: Assemble module-2 project
+      shell: bash
+      env:
+        ZC_ARCH: ${{ inputs.arch }}
+      run: |
+        set -Eeuo pipefail
+        echo "Assembling module-2 project from $PROJECT_DIR (arch $ZC_ARCH)"
+        # Script refuses in-place transform of a pristine export path
+        # (project-yaml/ExportedProject); assemble to a separate out dir
+        # and point subsequent steps at it.
+        MOD2_DIR="$GITHUB_WORKSPACE/zhen-mod2"
+        python3 "$RUNNER_TEMP/assemble-mod2.py" --project "$PROJECT_DIR" --arch "$ZC_ARCH" --out "$MOD2_DIR"
+        echo "PROJECT_DIR=$MOD2_DIR" >> "$GITHUB_ENV"
+        PROJECT_DIR="$MOD2_DIR"
+        test -f "$PROJECT_DIR/Assets/Editor/ZcMod2Build.cs" || {
+          echo "::error::Assembly script did not produce Assets/Editor/ZcMod2Build.cs (contract violation)."
+          exit 1
+        }
+        grep -n 'm_RefreshImportMode' "$PROJECT_DIR/ProjectSettings/EditorSettings.asset" || \
+          echo "::warning::m_RefreshImportMode not found; first import will be serial."
+        echo "Project size after assembly:"
+        du -sh "$PROJECT_DIR"
+        df -h "$GITHUB_WORKSPACE"
+
+    - name: Build Android module-2 APK
+      shell: bash
+      env:
+        ZC_ARCH: ${{ inputs.arch }}
+        ZC_KEYSTORE_PATH: ${{ runner.temp }}/zhen-caixiang.keystore
+        ZC_KEYSTORE_PASSWORD: ${{ secrets.ZC_KEYSTORE_PASSWORD }}
+        ZC_KEY_ALIAS: ${{ secrets.ZC_KEY_ALIAS }}
+        ZC_KEY_PASSWORD: ${{ secrets.ZC_KEY_PASSWORD }}
+      run: |
+        set -euo pipefail
+        EDITOR="$HOME/Unity/Hub/Editor/$UNITY_VERSION/Editor/Unity"
+        LOG="$GITHUB_WORKSPACE/editor.log"
+        test -x "$EDITOR"
+        test -f "$PROJECT_DIR/Assets/Editor/ZcMod2Build.cs"
+
+        CPU_COUNT="$(nproc)"
+        MEMORY_GB="$(awk '/MemTotal/ {printf "%.1f", $2/1024/1024}' /proc/meminfo)"
+        UNITY_WORKERS="$(( CPU_COUNT > 1 ? CPU_COUNT - 1 : 1 ))"
+        export GRADLE_USER_HOME="$HOME/.gradle"
+        echo "Runner CPU count: $CPU_COUNT"
+        echo "Runner memory: ${MEMORY_GB} GiB"
+        echo "Unity JobQueue workers: $UNITY_WORKERS"
+        echo "Target arch: $ZC_ARCH"
+
+        # Do not abort on Unity exit code: print verdict greps and the log
+        # tail into the job log itself (sword run lost its editor.log
+        # artifact once, leaving no evidence).
+        set +e
+        "$EDITOR" \
+          -batchmode \
+          -nographics \
+          -job-worker-count "$UNITY_WORKERS" \
+          -buildTarget Android \
+          -quit \
+          -projectPath "$PROJECT_DIR" \
+          -executeMethod ZcMod2Build.Build \
+          -logFile "$LOG"
+        UNITY_EXIT=$?
+        set -e
+        echo "Unity Android build process exited with code $UNITY_EXIT."
+
+        echo "========== DISK AFTER BUILD =========="
+        df -h
+        df -i
+        echo "Library size (cache decision measurement, not cached):"
+        du -sh "$PROJECT_DIR/Library" 2>/dev/null || echo "no Library dir"
+
+        echo "========== VERDICT GREPS (build-plan §1) =========="
+        CS_ERRORS=$(grep -cE 'error CS[0-9]+' "$LOG" || true)
+        SHADER_ERRORS=$(grep -ciE 'shader error|error in shader|shader compilation failed|compilation failed.*shader' "$LOG" || true)
+        MISSING_SCRIPTS=$(grep -ciE 'missing script|the referenced script.*missing' "$LOG" || true)
+        echo "C# compile errors:      $CS_ERRORS"
+        echo "Shader errors:          $SHADER_ERRORS"
+        echo "Missing Script mentions: $MISSING_SCRIPTS"
+        if [ "$CS_ERRORS" -ne 0 ]; then
+          grep -nE 'error CS[0-9]+' "$LOG" | head -50 || true
+        fi
+        if [ "$SHADER_ERRORS" -ne 0 ]; then
+          grep -niE 'shader error|error in shader|shader compilation failed' "$LOG" | head -50 || true
+        fi
+        if [ "$MISSING_SCRIPTS" -ne 0 ]; then
+          grep -niE 'missing script|the referenced script.*missing' "$LOG" | head -50 || true
+        fi
+
+        if [ "$UNITY_EXIT" -ne 0 ]; then
+          echo "========== GRADLE/BUILD FAILURE CONTEXT =========="
+          grep -n -A 12 "FAILURE: Build failed" "$LOG" || true
+          grep -n "What went wrong" -A 4 "$LOG" || true
+          grep -n "Exception: Android build failed" "$LOG" || true
+          echo "========== LOG TAIL =========="
+          tail -60 "$LOG" || true
+          exit "$UNITY_EXIT"
+        fi
+
+        test -s "$PROJECT_DIR/build/android/ZhenCaixiang-mod2.apk"
+        echo "APK build completed."
+
+    - name: Return Unity Personal license seat
+      id: return-license
+      if: always()
+      continue-on-error: true
+      shell: bash
+      run: |
+        set +e
+        echo "Returning Unity Personal license..."
+        if ! command -v unity-cli >/dev/null 2>&1; then
+          echo "::warning::unity-cli executable not found."
+          exit 0
+        fi
+        unity-cli --version
+        command -v unity-cli
+        unity-cli return-license --license personal --when always
+        RESULT=$?
+        if [ "$RESULT" -eq 0 ]; then
+          echo "Unity Personal license returned successfully."
+        else
+          echo "::error::Unity license return failed with exit code $RESULT."
+        fi
+        exit "$RESULT"
+
+    - name: Save Gradle dependency cache
+      if: success() && steps.gradle-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          ~/.gradle/caches
+          ~/.gradle/wrapper
+        key: Gradle-Unity-2022.3.62f2-android-v1
+
+    - name: Verdict - validate APK
+      shell: bash
+      run: |
+        set -euo pipefail
+        APK="$PROJECT_DIR/build/android/ZhenCaixiang-mod2.apk"
+        echo "========== BUILD VERDICT =========="
+        if [ ! -s "$APK" ]; then
+          echo "::error::APK file missing or empty: $APK"
+          exit 1
+        fi
+        ls -lh "$APK"
+        echo "APK SHA256:"
+        sha256sum "$APK"
+        echo "APK size: $(stat -c '%s bytes' "$APK")"
+        echo "BUILD VERDICT: PASS (runtime verdict still requires InstaBox check)"
+
+    - name: Upload module-2 APK
+      uses: actions/upload-artifact@v4
+      with:
+        name: zhen-caixiang-mod2-${{ inputs.arch }}-apk
+        path: zhen-mod2/build/android/ZhenCaixiang-mod2.apk
+        if-no-files-found: error
+        retention-days: 14
+
+    - name: Upload editor log
+      uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: zhen-mod2-editor-log
+        path: editor.log
+        if-no-files-found: warn
+        retention-days: 14
+
+    # Keep APK/log uploads available even if license return fails, then fail
+    # explicitly so a seat-release problem cannot be silently ignored.
+    - name: Enforce Unity Personal license return
+      if: always() && steps.return-license.outcome == 'failure'
+      shell: bash
+      run: |
+        echo "::error::Unity Personal license return failed. Check the return-license step before starting another build."
+        exit 1
