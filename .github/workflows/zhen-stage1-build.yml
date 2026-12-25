@@ -27,6 +27,16 @@ on:
         options:
           - x86_64
           - arm64
+      variant:
+        description: "Residual-fix variant (none/A/B/AB)"
+        required: false
+        type: choice
+        default: "none"
+        options:
+          - none
+          - A
+          - B
+          - AB
       assemble_script_path:
         description: "Assembly script path inside private zhen repo"
         required: false
@@ -36,12 +46,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: zhen-caixiang-stage1-build
+  group: zhen-caixiang-stage1-build-${{ inputs.variant }}
   cancel-in-progress: false
 
 jobs:
   build:
-    name: Unity 2022.3.62f2 Android ${{ inputs.arch }} Stage1 APK
+    name: Unity 2022.3.62f2 Android ${{ inputs.arch }} Stage1 APK variant ${{ inputs.variant }}
     runs-on: ubuntu-24.04
     # 照搬玉莲之剑经验：冷轮导入是最大变量，超时给足避免中途被杀丢日志；
     # 诊断包预期冷轮 20-40 分钟（build-plan §4），超时只是保险丝。
@@ -494,7 +504,7 @@ jobs:
         # (project-yaml/ExportedProject); assemble to a separate out dir
         # and point subsequent steps at it.
         STAGE1_DIR="$GITHUB_WORKSPACE/zhen-stage1"
-        python3 "$RUNNER_TEMP/assemble-stage1.py" --project "$PROJECT_DIR" --arch "$ZC_ARCH" --out "$STAGE1_DIR"
+        python3 "$RUNNER_TEMP/assemble-stage1.py" --project "$PROJECT_DIR" --arch "$ZC_ARCH" --variant "${{ inputs.variant }}" --out "$STAGE1_DIR"
         echo "PROJECT_DIR=$STAGE1_DIR" >> "$GITHUB_ENV"
         PROJECT_DIR="$STAGE1_DIR"
         test -f "$PROJECT_DIR/Assets/Editor/ZcStage1Build.cs" || {
@@ -636,7 +646,7 @@ jobs:
     - name: Upload stage-1 APK
       uses: actions/upload-artifact@v4
       with:
-        name: zhen-caixiang-stage1-${{ inputs.arch }}-apk
+        name: zhen-caixiang-stage1-${{ inputs.arch }}-variant${{ inputs.variant }}-apk
         path: zhen-stage1/build/android/ZhenCaixiang-stage1.apk
         if-no-files-found: error
         retention-days: 14
@@ -645,7 +655,7 @@ jobs:
       uses: actions/upload-artifact@v4
       if: always()
       with:
-        name: zhen-stage1-editor-log
+        name: zhen-stage1-editor-log-variant${{ inputs.variant }}
         path: editor.log
         if-no-files-found: warn
         retention-days: 14
