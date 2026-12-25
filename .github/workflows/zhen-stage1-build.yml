@@ -28,7 +28,7 @@ on:
           - x86_64
           - arm64
       variant:
-        description: "Residual-fix variant (none/A/B/AB)"
+        description: "Residual-fix variant (none/A/B/AB/C1)"
         required: false
         type: choice
         default: "none"
@@ -37,6 +37,7 @@ on:
           - A
           - B
           - AB
+          - C1
       assemble_script_path:
         description: "Assembly script path inside private zhen repo"
         required: false
