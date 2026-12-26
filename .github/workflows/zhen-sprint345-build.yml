@@ -53,7 +53,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: zhen-caixiang-sprint345-build
+  group: zhen-caixiang-sprint345-${{ inputs.variant }}
   cancel-in-progress: false
 
 jobs:
