@@ -40,6 +40,7 @@ on:
           - C1
           - PP1A
           - MERGE
+          - FLESH8A
       assemble_script_path:
         description: "Assembly script path inside private zhen repo"
         required: false
