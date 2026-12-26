@@ -45,6 +45,7 @@ on:
           - FLESH8B
           - FLESH9
           - FLESHMERGE
+          - MAPMALL
           - FLESH6B
           - FLESH_INPUT
       assemble_script_path:
