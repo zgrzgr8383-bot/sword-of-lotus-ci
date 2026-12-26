@@ -1,0 +1,99 @@
+name: Zhen Caixiang Emulator Judge (spike)
+
+# Manual only. Never add pull_request here.
+# Downloads an existing successful build's APK artifact, boots an x86_64
+# Android emulator (KVM) on the free runner, installs, screenshots, taps,
+# dumps logcat. Replaces the serial InstaBox judging queue if it works.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Source build run id holding the APK artifact"
+        required: true
+        default: "51903968883"
+      artifact_name:
+        description: "APK artifact name in that run"
+        required: true
+        default: "zhen-caixiang-sprint345-x86_64-apk"
+      api_level:
+        description: "Emulator API level"
+        required: true
+        default: "34"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: zhen-emu-judge
+  cancel-in-progress: false
+
+jobs:
+  emu-judge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm; nproc; free -h | head -2
+
+      - name: Download APK artifact from source run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          T0=$(date +%s)
+          gh run download "${{ inputs.run_id }}" -R "${{ github.repository }}" \
+            -n "${{ inputs.artifact_name }}" -D apk-in
+          ls -la apk-in
+          echo "download_seconds=$(( $(date +%s) - T0 ))"
+
+      - name: Install pillow for pixel stats
+        run: pip install --quiet pillow
+
+      - name: AVD cache
+        uses: actions/cache@v4
+        id: avd-cache
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: avd-${{ inputs.api_level }}-google_apis-x86_64
+
+      - name: Create AVD snapshot (cache miss only)
+        if: steps.avd-cache.outputs.cache-hit != 'true'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ inputs.api_level }}
+          target: google_apis
+          arch: x86_64
+          profile: Nexus 6
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: echo "AVD created for cache"
+
+      - name: Boot emulator and judge
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ inputs.api_level }}
+          target: google_apis
+          arch: x86_64
+          profile: Nexus 6
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 4096
+          disable-animations: true
+          script: bash .github/scripts/emu-judge.sh
+
+      - name: Upload judge evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zhen-emu-judge-evidence-${{ github.run_id }}
+          path: emu-out/
+          if-no-files-found: warn
