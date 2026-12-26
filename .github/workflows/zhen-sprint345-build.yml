@@ -546,7 +546,7 @@ jobs:
         # Fail-closed: bad hash disables cache entirely for this run.
         SCRIPT_SHA="$(sha256sum "$RUNNER_TEMP/assemble-sprint345.py" | awk '{print $1}')"
         if [[ "$SCRIPT_SHA" =~ ^[0-9a-f]{64}$ ]]; then
-          echo "LIBCACHE_KEY=zhen-libcache-v1-${{ inputs.variant }}-${{ inputs.arch }}-$UNITY_VERSION-$SCRIPT_SHA" >> "$GITHUB_ENV"
+          echo "LIBCACHE_KEY=zhen-libcache-v2-${{ inputs.variant }}-${{ inputs.arch }}-$UNITY_VERSION-$SCRIPT_SHA" >> "$GITHUB_ENV"
           echo "LIBCACHE_OK=true" >> "$GITHUB_ENV"
           echo "Libcache key armed (script sha256 ${SCRIPT_SHA:0:12}...)"
         else
@@ -554,25 +554,29 @@ jobs:
           echo "::warning::Assemble script hash invalid; selective Library cache disabled this run."
         fi
 
-    # Selective Library cache v1: ShaderCache only (Bee excluded until
-    # single-variable verified; Artifacts/DB excluded until subdir sizes
-    # measured). Exact key only, NO restore-keys: cross-variant/arch/
-    # script reuse would destroy negative-control verdicts. x86_64 only.
-    # Poison-cache invalidation: bump v1->v2 in key prefix.
-    - name: Restore selective Library ShaderCache
+    # Selective Library cache v2 (2026-12-26 user approved freeing the
+    # sword Library cache ~2.54GB for this): Artifacts+ArtifactDB+
+    # SourceAssetDB (import cache, measured ~1.27G raw, kills the 6.2m
+    # full reimport) + ShaderCache (~514MiB). Bee still excluded
+    # (absolute-path/stale risk, single-variable later). x86_64 only.
+    # Prefix fallback same variant+arch+Unity across script changes:
+    # ArtifactDB stores source hashes, Unity reimports only changed
+    # assets, so stale entries cannot mask a broken asset (negative
+    # control: break an asset outside the script, build must go red).
+    # Poison-cache invalidation: bump v2->v3 in key prefix.
+    - name: Restore selective Library import+shader cache
       id: libcache
       if: env.LIBCACHE_OK == 'true' && inputs.arch == 'x86_64'
       uses: actions/cache/restore@v4
       with:
-        path: zhen-sprint345/Library/ShaderCache
+        path: |
+          zhen-sprint345/Library/Artifacts
+          zhen-sprint345/Library/ArtifactDB
+          zhen-sprint345/Library/SourceAssetDB
+          zhen-sprint345/Library/ShaderCache
         key: ${{ env.LIBCACHE_KEY }}
-        # workflow-opt round2: ShaderCache entries are content-hash
-        # addressed and Unity revalidates them, so prefix fallback
-        # across script changes is safe and lifts hit rate from ~0
-        # (script changes every round) to near-always. Save key stays
-        # exact; gate deletes older entries keeping total = 1.
         restore-keys: |
-          zhen-libcache-v1-${{ inputs.variant }}-${{ inputs.arch }}-${{ env.UNITY_VERSION }}-
+          zhen-libcache-v2-${{ inputs.variant }}-${{ inputs.arch }}-${{ env.UNITY_VERSION }}-
 
     - name: Build Android sprint345 APK
       id: build-apk
@@ -685,12 +689,16 @@ jobs:
         fi
         exit "$RESULT"
 
-    # Libcache save gate (after license return: cache compression must
-    # not hold a Unity seat). Total libcache entries capped at 1 by
-    # deleting older zhen-libcache-* before save; size cap 300MiB fits
-    # measured repo headroom (9.620GB/10GB) without touching sword
-    # caches or Gradle. Disk free <2GiB skips save (ENOSPC guard).
-    - name: Gate selective Library ShaderCache save
+    # Libcache v2 save gate (after license return: cache compression
+    # must not hold a Unity seat). Budget 2026-12-26: sword Library
+    # cache (2.54GB) deleted by user decision; repo usage ~7.08GB/10GB
+    # (Zhen Editor 6.44 + two Gradle 0.64), headroom ~2.92GB. Raw cap
+    # 2000MiB (measured Artifacts~1.2G+DBs~71M+ShaderCache~514M);
+    # actions/cache stores zstd-compressed. Anti-eviction: delete old
+    # zhen-libcache-* first (total stays 1), then skip save if usage
+    # still >8.05GB (e.g. sword Library rebuilt) so libcache can never
+    # LRU-evict the Editor cache. Disk free <2GiB skips (ENOSPC guard).
+    - name: Gate selective Library import+shader cache save
       id: libcache-gate
       if: always() && steps.build-apk.outcome == 'success' && env.LIBCACHE_OK == 'true' && inputs.arch == 'x86_64' && steps.libcache.outputs.cache-hit != 'true'
       shell: bash
@@ -699,24 +707,23 @@ jobs:
       run: |
         set -uo pipefail
         echo "do_save=false" >> "$GITHUB_OUTPUT"
-        SC="$GITHUB_WORKSPACE/zhen-sprint345/Library/ShaderCache"
-        if [ ! -d "$SC" ]; then echo "No ShaderCache dir; skip save."; exit 0; fi
-        SIZE_KB=$(du -sk "$SC" | awk '{print $1}')
-        # workflow-opt round2: measured ShaderCache 513-514 MiB
-        # (run 51913708712), old 300 MiB cap meant save NEVER happened.
-        # Cap 600 MiB raw; actions/cache stores zstd-compressed.
-        # Usage guard: skip if repo cache usage already > 9.75GB so
-        # libcache can never LRU-evict Editor/sword Library.
-        echo "ShaderCache size: $((SIZE_KB/1024)) MiB (cap 600 MiB)"
-        if [ "$SIZE_KB" -gt 614400 ]; then echo "Over cap; skip save."; exit 0; fi
-        USAGE=$(gh api "repos/$GITHUB_REPOSITORY/actions/cache/usage" --jq '.active_caches_size_in_bytes' 2>/dev/null || echo 0)
-        echo "Repo cache usage: $USAGE bytes"
-        if [ "$USAGE" -gt 9750000000 ]; then echo "Cache usage >9.75GB; skip save (eviction guard)."; exit 0; fi
+        LIB="$GITHUB_WORKSPACE/zhen-sprint345/Library"
+        SIZE_KB=0
+        for D in Artifacts ArtifactDB SourceAssetDB ShaderCache; do
+          if [ -d "$LIB/$D" ]; then
+            S=$(du -sk "$LIB/$D" | awk '{print $1}')
+            echo "Libcache part $D: $((S/1024)) MiB"
+            SIZE_KB=$((SIZE_KB+S))
+          else
+            echo "Libcache part $D missing; skip save."; exit 0
+          fi
+        done
+        echo "Libcache total: $((SIZE_KB/1024)) MiB raw (cap 2000 MiB)"
+        if [ "$SIZE_KB" -gt 2048000 ]; then echo "Over cap; skip save."; exit 0; fi
         FREE_KB=$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR==2{print $4}')
         echo "Disk free: $((FREE_KB/1024/1024)) GiB"
         if [ "$FREE_KB" -lt 2097152 ]; then echo "Disk free <2GiB; skip save."; exit 0; fi
-        # Delete older libcache entries so total stays 1 (eviction guard:
-        # never let libcache LRU-evict Editor/sword Library).
+        # Delete older libcache entries so total stays 1.
         gh api "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" \
           --jq '.actions_caches[] | select(.key | startswith("zhen-libcache-")) | "\(.id) \(.key)"' \
         | while read -r CID CKEY; do
@@ -725,14 +732,21 @@ jobs:
               gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$CID" || echo "::warning::delete $CID failed"
             fi
           done
+        USAGE=$(gh api "repos/$GITHUB_REPOSITORY/actions/cache/usage" --jq '.active_caches_size_in_bytes' 2>/dev/null || echo 0)
+        echo "Repo cache usage after old-libcache purge: $USAGE bytes"
+        if [ "$USAGE" -gt 8050000000 ]; then echo "Cache usage >8.05GB; skip save (eviction guard)."; exit 0; fi
         echo "do_save=true" >> "$GITHUB_OUTPUT"
 
-    - name: Save selective Library ShaderCache
+    - name: Save selective Library import+shader cache
       if: steps.libcache-gate.outputs.do_save == 'true'
       continue-on-error: true
       uses: actions/cache/save@v4
       with:
-        path: zhen-sprint345/Library/ShaderCache
+        path: |
+          zhen-sprint345/Library/Artifacts
+          zhen-sprint345/Library/ArtifactDB
+          zhen-sprint345/Library/SourceAssetDB
+          zhen-sprint345/Library/ShaderCache
         key: ${{ env.LIBCACHE_KEY }}
 
     - name: Save Gradle dependency cache
