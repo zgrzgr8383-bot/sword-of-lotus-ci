@@ -50,6 +50,10 @@ on:
           - FLESH6B
           - FLESH_INPUT
           - TOUCH
+          - MAPMYPARK
+          - MAPMANSION
+          - MAPTOKYO
+          - MAPSTATION
       assemble_script_path:
         description: "Assembly script path inside private zhen repo"
         required: false
