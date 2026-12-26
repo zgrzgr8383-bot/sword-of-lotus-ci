@@ -41,6 +41,7 @@ on:
           - PP1A
           - MERGE
           - FLESH8A
+          - FLESH6B
       assemble_script_path:
         description: "Assembly script path inside private zhen repo"
         required: false
