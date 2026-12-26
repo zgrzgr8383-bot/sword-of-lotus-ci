@@ -142,28 +142,30 @@ jobs:
           JAVA_REAL="$(readlink -f "$JAVA_REAL" 2>/dev/null || echo "$JAVA_REAL")"
         fi
 
-        for target in \
-          /usr/share/dotnet \
-          /opt/ghc \
-          /usr/local/share/boost \
-          /opt/hostedtoolcache/CodeQL \
-          /usr/share/swift \
-          /usr/local/share/powershell \
-          /opt/hostedtoolcache/Python \
-          /opt/hostedtoolcache/go \
-          /opt/hostedtoolcache/Ruby \
-          /usr/local/share/chromium \
-          /usr/local/lib/android \
-          /usr/share/miniconda; do
-          safe_remove "$target"
-        done
-
+        # Parallel deletion (2026-12-26 workflow-opt): targets are
+        # independent paths; PATH/JDK protection logic unchanged and runs
+        # before each rm. Cleanup still fully joins before cache restore
+        # (no overlap with restore/bootstrap: ENOSPC/apt-lock race).
+        REMOVE_TARGETS=(
+          /usr/share/dotnet
+          /opt/ghc
+          /usr/local/share/boost
+          /opt/hostedtoolcache/CodeQL
+          /usr/share/swift
+          /usr/local/share/powershell
+          /opt/hostedtoolcache/Python
+          /opt/hostedtoolcache/go
+          /opt/hostedtoolcache/Ruby
+          /usr/local/share/chromium
+          /usr/local/lib/android
+          /usr/share/miniconda
+        )
         for jdk in /usr/lib/jvm/temurin-*-jdk-amd64; do
           [[ -e "$jdk" ]] || continue
           if [[ "${JAVA_HOME:-}" == "$jdk"* || "$JAVA_REAL" == "$jdk/"* ]] || is_in_path "$jdk"; then
             echo "KEEP active JDK: $jdk"
           else
-            safe_remove "$jdk"
+            REMOVE_TARGETS+=("$jdk")
           fi
         done
 
@@ -172,18 +174,23 @@ jobs:
           if [[ "${JAVA_HOME:-}" == "$JAVA_CACHE"* || "$JAVA_REAL" == "$JAVA_CACHE/"* ]] || is_in_path "$JAVA_CACHE"; then
             echo "KEEP active Java toolcache: $JAVA_CACHE"
           else
-            safe_remove "$JAVA_CACHE"
+            REMOVE_TARGETS+=("$JAVA_CACHE")
           fi
         fi
 
-        sudo docker image prune -af || true
-        sudo apt-get clean
-
         if [[ "${CLEAN_ACTTOOLCACHE:-0}" == "1" ]]; then
-          safe_remove /opt/acttoolcache
+          REMOVE_TARGETS+=(/opt/acttoolcache)
         else
           echo "KEEP /opt/acttoolcache (CLEAN_ACTTOOLCACHE is not enabled)"
         fi
+
+        for target in "${REMOVE_TARGETS[@]}"; do
+          safe_remove "$target" &
+        done
+        sudo docker image prune -af > /dev/null 2>&1 &
+        sudo apt-get clean > /dev/null 2>&1 &
+        wait || true
+        echo "Parallel cleanup joined."
 
         echo "========== DISK AFTER CLEANUP =========="
         df -h "$GITHUB_WORKSPACE"
@@ -246,22 +253,17 @@ jobs:
             | xargs -P 4 -L 1 bash -c 'download_one "$@"' _
           cd "$PARTS_DIR"
           grep 'project\.tar\.part' upload300.sha256 > project-parts.sha256
-          echo "Verifying sha256 of 24 parts..."
-          sha256sum -c project-parts.sha256
-          echo "All parts sha256 OK. Concatenating..."
-          cat project.tar.part000 project.tar.part001 project.tar.part002 \
-              project.tar.part003 project.tar.part004 project.tar.part005 \
-              project.tar.part006 project.tar.part007 project.tar.part008 \
-              project.tar.part009 project.tar.part010 project.tar.part011 \
-              project.tar.part012 project.tar.part013 project.tar.part014 \
-              project.tar.part015 project.tar.part016 project.tar.part017 \
-              project.tar.part018 project.tar.part019 project.tar.part020 \
-              project.tar.part021 project.tar.part022 project.tar.part023 \
-              > "$RUNNER_TEMP/project.tar"
-          rm -f project.tar.part*
+          echo "Verifying sha256 of 24 parts (4-way parallel)..."
+          # Parallel checksum only; verification itself is never skipped
+          # (workflow-opt attacker #15). Any mismatch fails the step.
+          xargs -P 4 -d '\n' -I LINE sh -c 'echo "LINE" | sha256sum -c --quiet -' \
+            < project-parts.sha256
+          echo "All parts sha256 OK. Streaming parts into tar extract..."
+          # Stream cat|tar: avoids writing+reading a 6.87 GiB project.tar.
+          # pipefail is set for this step, so a tar failure still fails.
           mkdir -p "$GITHUB_WORKSPACE/zhen"
-          tar xf "$RUNNER_TEMP/project.tar" -C "$GITHUB_WORKSPACE/zhen"
-          rm -f "$RUNNER_TEMP/project.tar"
+          cat project.tar.part0* | tar xf - -C "$GITHUB_WORKSPACE/zhen"
+          rm -f project.tar.part*
           test -f "$GITHUB_WORKSPACE/zhen/project-yaml/ExportedProject/ProjectSettings/ProjectVersion.txt"
           grep -i editorVersion \
             "$GITHUB_WORKSPACE/zhen/project-yaml/ExportedProject/ProjectSettings/ProjectVersion.txt"
@@ -570,6 +572,11 @@ jobs:
         df -i
         echo "Library size (cache decision measurement, not cached):"
         du -sh "$PROJECT_DIR/Library" 2>/dev/null || echo "no Library dir"
+        echo "Library subdir sizes (workflow-opt measurement):"
+        du -sh "$PROJECT_DIR/Library"/* 2>/dev/null | sort -rh | head -15 || true
+        echo "Shader compile lines: $(grep -c 'Compiling shader' "$LOG" || true)"
+        echo "Asset pipeline refresh totals:"
+        grep -E 'Asset Pipeline Refresh.*Total:' "$LOG" | tail -5 || true
 
         echo "========== VERDICT GREPS (build-plan §1) =========="
         CS_ERRORS=$(grep -cE 'error CS[0-9]+' "$LOG" || true)
