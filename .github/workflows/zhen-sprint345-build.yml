@@ -42,6 +42,7 @@ on:
           - MERGE
           - FLESH7
           - FLESH8A
+          - FLESH8B
           - FLESH6B
           - FLESH_INPUT
       assemble_script_path:
