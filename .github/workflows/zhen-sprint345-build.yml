@@ -118,6 +118,18 @@ jobs:
         set -Eeuo pipefail
         echo "========== DISK BEFORE CLEANUP =========="
         df -h "$GITHUB_WORKSPACE"
+        # workflow-opt round2 (measured run 51913708712): runner disk
+        # 145G, avail BEFORE cleanup 85G, cleanup freed 32G in 110s.
+        # Build needs ~23G (Editor 6 + project 6.9 + Library 9.9 + APK).
+        # Gate: skip removal when avail >= 45GiB (2x need); ENOSPC guard
+        # preserved below threshold. Saves ~1.8m on current runners.
+        AVAIL_KB=$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR==2{print $4}')
+        echo "Disk avail before cleanup: $((AVAIL_KB/1024/1024)) GiB"
+        if [ "$AVAIL_KB" -ge 47185920 ]; then
+          echo "Avail >= 45GiB; skipping disk cleanup (workflow-opt round2)."
+          exit 0
+        fi
+        echo "Avail < 45GiB; running full disk cleanup."
 
         is_in_path() {
           local target="${1%/}" entry
@@ -253,13 +265,13 @@ jobs:
           export GH_TOKEN PRIVATE_REPO PARTS_DIR
           export -f download_one
           awk '{print $1, $2}' "$RUNNER_TEMP/assets.txt" \
-            | xargs -P 4 -L 1 bash -c 'download_one "$@"' _
+            | xargs -P 8 -L 1 bash -c 'download_one "$@"' _
           cd "$PARTS_DIR"
           grep 'project\.tar\.part' upload300.sha256 > project-parts.sha256
           echo "Verifying sha256 of 24 parts (4-way parallel)..."
           # Parallel checksum only; verification itself is never skipped
           # (workflow-opt attacker #15). Any mismatch fails the step.
-          xargs -P 4 -d '\n' -I LINE sh -c 'echo "LINE" | sha256sum -c --quiet -' \
+          xargs -P 8 -d '\n' -I LINE sh -c 'echo "LINE" | sha256sum -c --quiet -' \
             < project-parts.sha256
           echo "All parts sha256 OK. Streaming parts into tar extract..."
           # Stream cat|tar: avoids writing+reading a 6.87 GiB project.tar.
@@ -553,6 +565,13 @@ jobs:
       with:
         path: zhen-sprint345/Library/ShaderCache
         key: ${{ env.LIBCACHE_KEY }}
+        # workflow-opt round2: ShaderCache entries are content-hash
+        # addressed and Unity revalidates them, so prefix fallback
+        # across script changes is safe and lifts hit rate from ~0
+        # (script changes every round) to near-always. Save key stays
+        # exact; gate deletes older entries keeping total = 1.
+        restore-keys: |
+          zhen-libcache-v1-${{ inputs.variant }}-${{ inputs.arch }}-${{ env.UNITY_VERSION }}-
 
     - name: Build Android sprint345 APK
       id: build-apk
@@ -572,7 +591,10 @@ jobs:
 
         CPU_COUNT="$(nproc)"
         MEMORY_GB="$(awk '/MemTotal/ {printf "%.1f", $2/1024/1024}' /proc/meminfo)"
-        UNITY_WORKERS="$(( CPU_COUNT > 1 ? CPU_COUNT - 1 : 1 ))"
+        # workflow-opt round2: workers = nproc (was nproc-1). Import is
+        # parallel (m_RefreshImportMode: 1) and runner has 15.6GiB;
+        # judged by >=3 round median, revert if OOM/slower.
+        UNITY_WORKERS="$CPU_COUNT"
         export GRADLE_USER_HOME="$HOME/.gradle"
         echo "Runner CPU count: $CPU_COUNT"
         echo "Runner memory: ${MEMORY_GB} GiB"
@@ -603,6 +625,8 @@ jobs:
         du -sh "$PROJECT_DIR/Library" 2>/dev/null || echo "no Library dir"
         echo "Library subdir sizes (workflow-opt measurement):"
         du -sh "$PROJECT_DIR/Library"/* 2>/dev/null | sort -rh | head -15 || true
+        echo "Bee subdir sizes (IL2CPP cache decision measurement):"
+        du -sh "$PROJECT_DIR/Library/Bee"/* 2>/dev/null | sort -rh | head -10 || true
         echo "Shader compile lines: $(grep -c 'Compiling shader' "$LOG" || true)"
         echo "Asset pipeline refresh totals:"
         grep -E 'Asset Pipeline Refresh.*Total:' "$LOG" | tail -5 || true
@@ -677,8 +701,16 @@ jobs:
         SC="$GITHUB_WORKSPACE/zhen-sprint345/Library/ShaderCache"
         if [ ! -d "$SC" ]; then echo "No ShaderCache dir; skip save."; exit 0; fi
         SIZE_KB=$(du -sk "$SC" | awk '{print $1}')
-        echo "ShaderCache size: $((SIZE_KB/1024)) MiB (cap 300 MiB)"
-        if [ "$SIZE_KB" -gt 307200 ]; then echo "Over cap; skip save (sizes logged for next design round)."; exit 0; fi
+        # workflow-opt round2: measured ShaderCache 513-514 MiB
+        # (run 51913708712), old 300 MiB cap meant save NEVER happened.
+        # Cap 600 MiB raw; actions/cache stores zstd-compressed.
+        # Usage guard: skip if repo cache usage already > 9.75GB so
+        # libcache can never LRU-evict Editor/sword Library.
+        echo "ShaderCache size: $((SIZE_KB/1024)) MiB (cap 600 MiB)"
+        if [ "$SIZE_KB" -gt 614400 ]; then echo "Over cap; skip save."; exit 0; fi
+        USAGE=$(gh api "repos/$GITHUB_REPOSITORY/actions/cache/usage" --jq '.active_caches_size_in_bytes' 2>/dev/null || echo 0)
+        echo "Repo cache usage: $USAGE bytes"
+        if [ "$USAGE" -gt 9750000000 ]; then echo "Cache usage >9.75GB; skip save (eviction guard)."; exit 0; fi
         FREE_KB=$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR==2{print $4}')
         echo "Disk free: $((FREE_KB/1024/1024)) GiB"
         if [ "$FREE_KB" -lt 2097152 ]; then echo "Disk free <2GiB; skip save."; exit 0; fi
