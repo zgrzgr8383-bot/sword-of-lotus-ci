@@ -40,6 +40,7 @@ on:
           - C1
           - PP1A
           - MERGE
+          - FLESH7
           - FLESH8A
           - FLESH6B
       assemble_script_path:
