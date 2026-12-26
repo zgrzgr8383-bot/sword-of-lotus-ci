@@ -51,6 +51,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: zhen-caixiang-sprint345-${{ inputs.variant }}
@@ -525,8 +526,34 @@ jobs:
         echo "Project size after assembly:"
         du -sh "$PROJECT_DIR"
         df -h "$GITHUB_WORKSPACE"
+        # Selective Library cache key (workflow-opt): variant+arch+Unity+
+        # assemble-script sha256, exact match only, no restore-keys.
+        # Fail-closed: bad hash disables cache entirely for this run.
+        SCRIPT_SHA="$(sha256sum "$RUNNER_TEMP/assemble-sprint345.py" | awk '{print $1}')"
+        if [[ "$SCRIPT_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+          echo "LIBCACHE_KEY=zhen-libcache-v1-${{ inputs.variant }}-${{ inputs.arch }}-$UNITY_VERSION-$SCRIPT_SHA" >> "$GITHUB_ENV"
+          echo "LIBCACHE_OK=true" >> "$GITHUB_ENV"
+          echo "Libcache key armed (script sha256 ${SCRIPT_SHA:0:12}...)"
+        else
+          echo "LIBCACHE_OK=false" >> "$GITHUB_ENV"
+          echo "::warning::Assemble script hash invalid; selective Library cache disabled this run."
+        fi
+
+    # Selective Library cache v1: ShaderCache only (Bee excluded until
+    # single-variable verified; Artifacts/DB excluded until subdir sizes
+    # measured). Exact key only, NO restore-keys: cross-variant/arch/
+    # script reuse would destroy negative-control verdicts. x86_64 only.
+    # Poison-cache invalidation: bump v1->v2 in key prefix.
+    - name: Restore selective Library ShaderCache
+      id: libcache
+      if: env.LIBCACHE_OK == 'true' && inputs.arch == 'x86_64'
+      uses: actions/cache/restore@v4
+      with:
+        path: zhen-sprint345/Library/ShaderCache
+        key: ${{ env.LIBCACHE_KEY }}
 
     - name: Build Android sprint345 APK
+      id: build-apk
       shell: bash
       env:
         ZC_ARCH: ${{ inputs.arch }}
@@ -630,6 +657,48 @@ jobs:
           echo "::error::Unity license return failed with exit code $RESULT."
         fi
         exit "$RESULT"
+
+    # Libcache save gate (after license return: cache compression must
+    # not hold a Unity seat). Total libcache entries capped at 1 by
+    # deleting older zhen-libcache-* before save; size cap 300MiB fits
+    # measured repo headroom (9.620GB/10GB) without touching sword
+    # caches or Gradle. Disk free <2GiB skips save (ENOSPC guard).
+    - name: Gate selective Library ShaderCache save
+      id: libcache-gate
+      if: always() && steps.build-apk.outcome == 'success' && env.LIBCACHE_OK == 'true' && inputs.arch == 'x86_64' && steps.libcache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -uo pipefail
+        echo "do_save=false" >> "$GITHUB_OUTPUT"
+        SC="$GITHUB_WORKSPACE/zhen-sprint345/Library/ShaderCache"
+        if [ ! -d "$SC" ]; then echo "No ShaderCache dir; skip save."; exit 0; fi
+        SIZE_KB=$(du -sk "$SC" | awk '{print $1}')
+        echo "ShaderCache size: $((SIZE_KB/1024)) MiB (cap 300 MiB)"
+        if [ "$SIZE_KB" -gt 307200 ]; then echo "Over cap; skip save (sizes logged for next design round)."; exit 0; fi
+        FREE_KB=$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR==2{print $4}')
+        echo "Disk free: $((FREE_KB/1024/1024)) GiB"
+        if [ "$FREE_KB" -lt 2097152 ]; then echo "Disk free <2GiB; skip save."; exit 0; fi
+        # Delete older libcache entries so total stays 1 (eviction guard:
+        # never let libcache LRU-evict Editor/sword Library).
+        gh api "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" \
+          --jq '.actions_caches[] | select(.key | startswith("zhen-libcache-")) | "\(.id) \(.key)"' \
+        | while read -r CID CKEY; do
+            if [ "$CKEY" != "$LIBCACHE_KEY" ]; then
+              echo "Deleting old libcache $CID $CKEY"
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$CID" || echo "::warning::delete $CID failed"
+            fi
+          done
+        echo "do_save=true" >> "$GITHUB_OUTPUT"
+
+    - name: Save selective Library ShaderCache
+      if: steps.libcache-gate.outputs.do_save == 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: zhen-sprint345/Library/ShaderCache
+        key: ${{ env.LIBCACHE_KEY }}
 
     - name: Save Gradle dependency cache
       if: success() && steps.gradle-cache.outputs.cache-hit != 'true'
