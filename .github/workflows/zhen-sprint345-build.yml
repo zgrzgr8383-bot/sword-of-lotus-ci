@@ -48,6 +48,7 @@ on:
           - MAPMALL
           - FLESH6B
           - FLESH_INPUT
+          - TOUCH
       assemble_script_path:
         description: "Assembly script path inside private zhen repo"
         required: false
