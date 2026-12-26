@@ -43,6 +43,7 @@ on:
           - FLESH7
           - FLESH8A
           - FLESH8B
+          - FLESH9
           - FLESH6B
           - FLESH_INPUT
       assemble_script_path:
