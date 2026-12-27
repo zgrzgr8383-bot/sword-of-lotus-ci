@@ -58,6 +58,11 @@ on:
         description: "Assembly script path inside private zhen repo"
         required: false
         default: "scripts/assemble-sprint345.py"
+      apk_recompress:
+        description: "Lossless APK deflate-9 recompress + zipalign + resign same key (volume no-regret, ~1.3% smaller, +~3min)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -765,6 +770,55 @@ jobs:
           ~/.gradle/caches
           ~/.gradle/wrapper
         key: Gradle-Unity-2022.3.62f2-android-v1
+
+    # Volume no-regret (2026-12-27): Gradle deflate is not level 9.
+    # Recompress deflated entries at level 9, keep stored entries stored
+    # (resources.arsc/.resource alignment semantics), zipalign, resign
+    # with the same ZC keystore. Locally measured on TOUCH APK
+    # 237,486,235 -> 234,489,891 unsigned (-1.26%), entry set/CRC/type
+    # identical. Opt-in; fail-closed if requested but tools missing.
+    - name: Lossless APK recompress (deflate-9 + zipalign + resign)
+      if: success() && inputs.apk_recompress
+      shell: bash
+      env:
+        ZC_KS_PASS: ${{ secrets.ZC_KEYSTORE_PASSWORD }}
+        ZC_KEY_PASS: ${{ secrets.ZC_KEY_PASSWORD }}
+        ZC_ALIAS: ${{ secrets.ZC_KEY_ALIAS }}
+      run: |
+        set -euo pipefail
+        APK="$PROJECT_DIR/build/android/ZhenCaixiang-sprint345.apk"
+        BEFORE=$(stat -c %s "$APK")
+        SDK="$HOME/Unity/Hub/Editor/$UNITY_VERSION/Editor/Data/PlaybackEngines/AndroidPlayer/SDK"
+        BT=$(ls -d "$SDK"/build-tools/*/ | sort -V | tail -1)
+        test -x "${BT}zipalign" && test -x "${BT}apksigner"
+        python3 - "$APK" "$RUNNER_TEMP/recompressed.apk" <<'PYEOF'
+        import sys, zipfile
+        src, dst = sys.argv[1], sys.argv[2]
+        zin = zipfile.ZipFile(src)
+        def is_sig(n):
+            u = n.upper()
+            return u.startswith("META-INF/") and (u.endswith((".SF",".RSA",".DSA",".EC")) or u == "META-INF/MANIFEST.MF")
+        infos = [i for i in zin.infolist() if not is_sig(i.filename)]
+        with zipfile.ZipFile(dst, "w") as zout:
+            for i in infos:
+                zi = zipfile.ZipInfo(i.filename, date_time=i.date_time)
+                zi.external_attr = i.external_attr
+                zi.create_system = i.create_system
+                zi.compress_type = i.compress_type
+                zi._compresslevel = 9
+                zout.writestr(zi, zin.read(i.filename))
+        print("entries", len(infos))
+        PYEOF
+        "${BT}zipalign" -f -p 4 "$RUNNER_TEMP/recompressed.apk" "$RUNNER_TEMP/aligned.apk"
+        "${BT}zipalign" -c -p 4 "$RUNNER_TEMP/aligned.apk"
+        "${BT}apksigner" sign --ks "$RUNNER_TEMP/zhen-caixiang.keystore" \
+          --ks-pass env:ZC_KS_PASS --key-pass env:ZC_KEY_PASS \
+          --ks-key-alias "$ZC_ALIAS" --out "$RUNNER_TEMP/signed.apk" \
+          "$RUNNER_TEMP/aligned.apk"
+        "${BT}apksigner" verify --print-certs "$RUNNER_TEMP/signed.apk" | head -3
+        mv "$RUNNER_TEMP/signed.apk" "$APK"
+        AFTER=$(stat -c %s "$APK")
+        echo "APK recompress: $BEFORE -> $AFTER bytes (saved $((BEFORE-AFTER)))"
 
     - name: Verdict - validate APK
       shell: bash
