@@ -71,7 +71,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: zhen-caixiang-sprint345-${{ inputs.variant }}
+  group: zhen-caixiang-sprint345-${{ inputs.variant }}-${{ inputs.arch }}
   cancel-in-progress: false
 
 jobs:
@@ -121,6 +121,18 @@ jobs:
           echo "::error::Expected 24 project.tar parts in products release, got $COUNT"
           exit 1
         fi
+
+    - name: Dry-run compile gate (fail fast before bootstrap)
+      shell: bash
+      env:
+        GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+      run: |
+        set -Eeuo pipefail; T0=$(date +%s)
+        curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" "https://api.github.com/repos/$PRIVATE_REPO/contents/${{ inputs.assemble_script_path }}" -o "$RUNNER_TEMP/dry-assemble.py"
+        python3 -m py_compile "$RUNNER_TEMP/dry-assemble.py"
+        # Known-invalid Unity API patterns that previously burned a build (CS0117 IconKind.Adaptive)
+        if grep -nE 'IconKind\.Adaptive|TextureImporterFormat\.ASTC_[0-9]+x[0-9]+[^0-9]' "$RUNNER_TEMP/dry-assemble.py"; then echo "::error::dry gate: invalid Unity API pattern"; exit 1; fi
+        echo "dry gate OK in $(( $(date +%s)-T0 ))s"
 
     # Disk cleanup copied from sword-of-lotus android-build.yml (proven).
     # This build needs 25 GB+: project 6.9 GiB + tar parts 6.87 GiB +
