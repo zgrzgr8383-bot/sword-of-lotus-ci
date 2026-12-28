@@ -131,14 +131,14 @@ jobs:
         set -Eeuo pipefail
         cat > judge-cert.pem <<'CERT'
         [ARMOR_BLOCK_PLACEHOLDER_1]        CERT
-                openssl cms -encrypt -binary -in diag-presigned.txt \
-                  -out diag-presigned.enc -outform DER judge-cert.pem
-                rm -f diag-presigned.txt judge-cert.pem
-                ls -la diag-presigned.enc
+        openssl cms -encrypt -binary -in diag-presigned.txt \
+          -out diag-presigned.enc -outform DER judge-cert.pem
+        rm -f diag-presigned.txt judge-cert.pem
+        ls -la diag-presigned.enc
 
-            - name: Upload encrypted presigned artifact
-              uses: actions/upload-artifact@v4
-              with:
-                name: zhen-b2-presigned-encrypted
-                path: diag-presigned.enc
-                retention-days: 1
+    - name: Upload encrypted presigned artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: zhen-b2-presigned-encrypted
+        path: diag-presigned.enc
+        retention-days: 1
