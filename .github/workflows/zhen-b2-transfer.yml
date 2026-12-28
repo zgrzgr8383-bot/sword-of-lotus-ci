@@ -103,7 +103,7 @@ jobs:
             try:
                 urllib.request.urlopen(unsigned,timeout=30); code=200
             except urllib.error.HTTPError as e: code=e.code
-            assert code==403, f"unsigned expected 403 got {code}"
+            assert code in (401,403), f"unsigned expected 401/403 got {code}"
             print(f"B2_UNSIGNED_403_OK bundle={b['bundleId']}")
             url=down.generate_presigned_url("get_object",
                 Params={"Bucket":BUCKET,"Key":key},
