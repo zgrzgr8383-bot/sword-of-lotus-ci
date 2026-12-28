@@ -1,0 +1,144 @@
+# Zhen Caixiang B2 true transfer: upload real map bundles to private
+# Backblaze B2 bucket zhen-caixiang-maps + signed-download verification.
+# Keys ONLY from GitHub Secrets (never repo/chat/APK):
+#   B2_UPLOAD_KEY_ID / B2_UPLOAD_APP_KEY     (read-write, bucket-limited)
+#   B2_DOWNLOAD_KEY_ID / B2_DOWNLOAD_APP_KEY (read-only, bucket-limited)
+# Presigned URLs for the InstaBox judge are CMS-encrypted to the judge
+# cert below (private key stays on the judge machine) and uploaded as an
+# artifact; plaintext signed URLs never leave this runner.
+name: Zhen Caixiang B2 Transfer
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: "Build run holding zhen-map-bundles-variantB2BUNDLE artifact"
+        required: true
+        default: "52229745765"
+      presign_expires:
+        description: "Presigned URL lifetime seconds for judge"
+        required: false
+        default: "3600"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: zhen-b2-transfer
+  cancel-in-progress: false
+
+jobs:
+  transfer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - name: Gate - B2 secrets present (names only, never values)
+      env:
+        B2_UPLOAD_KEY_ID: ${{ secrets.B2_UPLOAD_KEY_ID }}
+        B2_UPLOAD_APP_KEY: ${{ secrets.B2_UPLOAD_APP_KEY }}
+        B2_DOWNLOAD_KEY_ID: ${{ secrets.B2_DOWNLOAD_KEY_ID }}
+        B2_DOWNLOAD_APP_KEY: ${{ secrets.B2_DOWNLOAD_APP_KEY }}
+      run: |
+        set -uo pipefail
+        missing=""
+        for n in B2_UPLOAD_KEY_ID B2_UPLOAD_APP_KEY B2_DOWNLOAD_KEY_ID B2_DOWNLOAD_APP_KEY; do
+          if [ -z "${!n:-}" ]; then missing="$missing $n"; fi
+        done
+        if [ -n "$missing" ]; then
+          echo "::error::Missing GitHub Secrets:$missing"
+          echo "Create bucket-limited Application Keys in Backblaze console and"
+          echo "store them directly as repo Secrets (never chat/repo/APK)."
+          exit 1
+        fi
+        echo "B2 secrets gate OK (4/4 present)"
+
+    - name: Download bundle artifact from source build
+      uses: actions/download-artifact@v4
+      with:
+        name: zhen-map-bundles-variantB2BUNDLE
+        run-id: ${{ inputs.source_run_id }}
+        github-token: ${{ github.token }}
+        path: bundles
+
+    - name: Upload to B2 + signed download verification
+      env:
+        B2_UPLOAD_KEY_ID: ${{ secrets.B2_UPLOAD_KEY_ID }}
+        B2_UPLOAD_APP_KEY: ${{ secrets.B2_UPLOAD_APP_KEY }}
+        B2_DOWNLOAD_KEY_ID: ${{ secrets.B2_DOWNLOAD_KEY_ID }}
+        B2_DOWNLOAD_APP_KEY: ${{ secrets.B2_DOWNLOAD_APP_KEY }}
+        PRESIGN_EXPIRES: ${{ inputs.presign_expires }}
+      run: |
+        set -Eeuo pipefail
+        pip install -q boto3
+        ls -la bundles
+        python3 - <<'PY'
+        import hashlib, json, os, pathlib, urllib.request, urllib.error
+        import boto3
+        BUCKET="zhen-caixiang-maps"; REGION="us-west-004"
+        EP=f"https://s3.{REGION}.backblazeb2.com"
+        d=pathlib.Path("bundles")
+        catalog=json.loads((d/"catalog.json").read_text())
+        version=catalog["version"]
+        up=boto3.client("s3",endpoint_url=EP,region_name=REGION,
+            aws_access_key_id=os.environ["B2_UPLOAD_KEY_ID"],
+            aws_secret_access_key=os.environ["B2_UPLOAD_APP_KEY"])
+        down=boto3.client("s3",endpoint_url=EP,region_name=REGION,
+            aws_access_key_id=os.environ["B2_DOWNLOAD_KEY_ID"],
+            aws_secret_access_key=os.environ["B2_DOWNLOAD_APP_KEY"])
+        presigned={}
+        for b in catalog["bundles"]:
+            data=(d/b["bundleId"]).read_bytes()
+            sha=hashlib.sha256(data).hexdigest()
+            assert len(data)==b["sizeBytes"] and sha==b["sha256"], f"catalog mismatch {b['bundleId']}"
+            key=f"bundles/{version}/{b['bundleId']}.bundle"
+            up.put_object(Bucket=BUCKET,Key=key,Body=data,
+                ContentType="application/octet-stream",
+                Metadata={"sha256":sha,"version":version})
+            head=up.head_object(Bucket=BUCKET,Key=key)
+            assert head["ContentLength"]==b["sizeBytes"]
+            print(f"B2_UPLOAD_OK key={key} size={len(data)} sha256={sha}")
+            # negative: unsigned GET on private bucket must be 403
+            unsigned=f"https://{BUCKET}.s3.{REGION}.backblazeb2.com/{key}"
+            try:
+                urllib.request.urlopen(unsigned,timeout=30); code=200
+            except urllib.error.HTTPError as e: code=e.code
+            assert code==403, f"unsigned expected 403 got {code}"
+            print(f"B2_UNSIGNED_403_OK bundle={b['bundleId']}")
+            url=down.generate_presigned_url("get_object",
+                Params={"Bucket":BUCKET,"Key":key},
+                ExpiresIn=int(os.environ["PRESIGN_EXPIRES"]))
+            presigned[b["bundleId"]]=url
+            # Range 206 via presigned URL
+            req=urllib.request.Request(url,headers={"Range":"bytes=224965-"})
+            with urllib.request.urlopen(req,timeout=60) as r:
+                assert r.status==206, f"range status {r.status}"
+                body=r.read()
+            assert len(body)==b["sizeBytes"]-224965
+            print(f"B2_RANGE_206_OK bundle={b['bundleId']} bytes={len(body)}")
+            # full signed download sha reconciliation
+            with urllib.request.urlopen(url,timeout=120) as r:
+                full=r.read()
+            assert hashlib.sha256(full).hexdigest()==b["sha256"]
+            print(f"B2_SIGNED_DOWNLOAD_OK bundle={b['bundleId']} size={len(full)}")
+        pathlib.Path("diag-presigned.txt").write_text(
+            "".join(f"{k}\t{v}\n" for k,v in presigned.items()))
+        print("B2_TRANSFER_DONE version="+version)
+        PY
+
+    - name: Encrypt presigned URLs for judge (CMS, cert only)
+      run: |
+        set -Eeuo pipefail
+        cat > judge-cert.pem <<'CERT'
+        [ARMOR_BLOCK_PLACEHOLDER_1]        CERT
+                openssl cms -encrypt -binary -in diag-presigned.txt \
+                  -out diag-presigned.enc -outform DER judge-cert.pem
+                rm -f diag-presigned.txt judge-cert.pem
+                ls -la diag-presigned.enc
+
+            - name: Upload encrypted presigned artifact
+              uses: actions/upload-artifact@v4
+              with:
+                name: zhen-b2-presigned-encrypted
+                path: diag-presigned.enc
+                retention-days: 1
