@@ -56,6 +56,7 @@ on:
           - MAPSTATION
           - VOLFULL
           - VOLNEG
+          - B2BUNDLE
       assemble_script_path:
         description: "Assembly script path inside private zhen repo"
         required: false
@@ -856,6 +857,15 @@ jobs:
         name: zhen-caixiang-sprint345-${{ inputs.arch }}-apk
         path: zhen-sprint345/build/android/ZhenCaixiang-sprint345.apk
         if-no-files-found: error
+        retention-days: 14
+
+    - name: Upload map bundles (B2BUNDLE variant only)
+      uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: zhen-map-bundles-variant${{ inputs.variant }}
+        path: zhen-sprint345/build/bundles
+        if-no-files-found: ignore
         retention-days: 14
 
     - name: Upload editor log
