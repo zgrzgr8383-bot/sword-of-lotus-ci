@@ -549,6 +549,7 @@ jobs:
       shell: bash
       env:
         ZC_ARCH: ${{ inputs.arch }}
+        GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
       run: |
         set -Eeuo pipefail
         echo "Assembling sprint345 project from $PROJECT_DIR (arch $ZC_ARCH)"
